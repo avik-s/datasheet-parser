@@ -21,6 +21,8 @@ def _part_code(text):
         return None
     if re.fullmatch(r"\d+(?:\.\d+)?\s*(?:V|VDC|A|mA|N|mm|cm|m|rpm|Hz|kHz|kg|°?C)", compact, re.I):
         return None
+    if re.fullmatch(r"\d+(?:\.\d+)?\s*(?:mm|cm|m)\s*/\s*(?:s|min|h)", compact, re.I):
+        return None
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ./_-]{1,39}", compact):
         return None
     letters = re.sub(r"[^A-Za-z]", "", compact)
@@ -29,7 +31,8 @@ def _part_code(text):
         return None
     # Part identifiers tend to contain a separator or start with a short
     # alphabetic product prefix. This rejects common tokens such as IP54.
-    if not re.search(r"[-_/]", compact) and len(letters) < 3:
+    compact_numeric_prefix = bool(re.fullmatch(r"\d{3,}[A-Z]{2,}", compact, re.IGNORECASE))
+    if not re.search(r"[-_/]", compact) and len(letters) < 3 and not compact_numeric_prefix:
         return None
     return compact
 
@@ -337,13 +340,201 @@ def _stock_columns(rows):
     return result
 
 
+def _maxon_winding_columns(page, rows, schema):
+    """Extract Maxon DCX values by their printed nominal-voltage winding column."""
+    title = re.search(r"\b(DCX\s+\d+\s+[A-Z])\b", (page.text or "")[:600], re.I)
+    if not title or "rated_voltage" not in schema["properties"]:
+        return {}, []
+    family = " ".join(title.group(1).upper().split())
+    motor_data = next((index for index, row in enumerate(rows)
+                       if re.search(r"\bMotor\s+Data\b", " ".join(word[4] for word in row), re.I)), None)
+    if motor_data is None:
+        return {}, []
+
+    voltage_row = None
+    voltage_unit = None
+    voltage_cells = []
+    for index in range(motor_data + 1, min(motor_data + 5, len(rows))):
+        row = rows[index]
+        line = " ".join(word[4] for word in row)
+        matched = table_label_match("rated_voltage", schema["properties"]["rated_voltage"].get(
+            "description", "Rated voltage"), line)
+        if not matched:
+            continue
+        unit = next(((position, word, unit_token(word[4])) for position, word in enumerate(row)
+                     if unit_token(word[4]) in ("V", "VDC")), None)
+        if not unit:
+            continue
+        cells = [(position, word, value) for position, word, value in numeric_words(row)
+                 if position > unit[0]]
+        if len(cells) < 2 or len({value for _, _, value in cells}) != len(cells):
+            continue
+        voltage_row, voltage_unit, voltage_cells = index, unit[2], cells
+        break
+    if voltage_row is None:
+        return {}, []
+
+    columns = []
+    for _, _, value in voltage_cells:
+        rendered = format(value, "g")
+        columns.append({
+            "part": f"{family} winding {rendered} V",
+            "voltage": value,
+        })
+
+    results = {"rated_voltage": []}
+    for column, ((_, word, value), variant) in enumerate(zip(voltage_cells, columns)):
+        key = (-2, voltage_row, column)
+        header = f"Nominal voltage {voltage_unit}"
+        page.table_cells[key] = {
+            "text": word[4], "header": header, "part": variant["part"],
+            "number": value, "variant_bound": True, "column_bound": True,
+            "winding_selection": True,
+        }
+        results["rated_voltage"].append(Candidate(
+            value=value, unit=voltage_unit,
+            source=Evidence(page=page.number, quote=word[4], context=header,
+                            part=variant["part"], table_cell=key,
+                            bbox=tuple(float(item) for item in word[:4])),
+        ))
+
+    voltage_centers = [center(word) for _, word, _ in voltage_cells]
+    widest_gap = max((right - left for left, right in zip(voltage_centers, voltage_centers[1:])),
+                     default=36.0)
+    voltage_top = (rows[voltage_row][0][1] + rows[voltage_row][0][3]) / 2
+    supported_fields = (
+        ("rated_current", "Rated current"),
+        ("rated_torque", "Rated torque"),
+        ("rated_speed", "Rated speed"),
+    )
+    for row_index in range(voltage_row + 1, len(rows)):
+        row = rows[row_index]
+        if (row[0][1] + row[0][3]) / 2 - voltage_top > 150:
+            break
+        line = " ".join(word[4] for word in row)
+        if not re.search(r"\b(?:nominal|rated)\b", line, re.I):
+            continue
+        matched_name = next((name for name, label in supported_fields
+                             if name in schema["properties"] and
+                             table_label_match(name, label, line)), None)
+        if not matched_name:
+            continue
+        target = schema["properties"][matched_name].get("x-unit")
+        unit_entry = next(((position, unit_token(word[4])) for position, word in enumerate(row)
+                           if unit_token(word[4]) in UNITS), None)
+        if not unit_entry:
+            continue
+        unit_index, unit = unit_entry
+        try:
+            normalize(1, unit, target)
+        except ValueError:
+            continue
+        cells = [(position, cell, number) for position, cell, number in numeric_words(row)
+                 if position > unit_index]
+        if len(cells) != len(columns):
+            continue
+        centers = [center(cell) for _, cell, _ in cells]
+        if any(abs(actual - expected) > widest_gap * .48
+               for actual, expected in zip(centers, voltage_centers)):
+            continue
+        label_text = " ".join(word[4] for word in row[:unit_index]
+                              if not re.fullmatch(r"\d{1,2}_", word[4]))
+        header = f"{label_text} {unit}".strip()
+        for column, ((_, cell_word, value), variant) in enumerate(zip(cells, columns)):
+            key = (-2, row_index, column)
+            page.table_cells[key] = {
+                "text": cell_word[4], "header": header, "part": variant["part"],
+                "number": value, "variant_bound": True, "column_bound": True,
+                "winding_selection": True,
+            }
+            results.setdefault(matched_name, []).append(Candidate(
+                value=value, unit=unit,
+                source=Evidence(page=page.number, quote=cell_word[4], context=header,
+                                part=variant["part"], table_cell=key,
+                                bbox=tuple(float(item) for item in cell_word[:4])),
+            ))
+    return results, [variant["part"] for variant in columns]
+
+
+def _maximum_dynamic_load(rows):
+    """Find the largest load in an explicitly labelled Dynamic table column."""
+    for header_index, row in enumerate(rows):
+        heading = " ".join(word[4] for word in row)
+        if not re.search(r"\bload\s*\(\s*lbs?\s*\)", heading, re.IGNORECASE):
+            continue
+        load_unit = "lbs" if re.search(r"\blbs\b", heading, re.IGNORECASE) else "lb"
+        for column_index in range(header_index + 1, min(header_index + 4, len(rows))):
+            column_row = rows[column_index]
+            dynamic = next((word for word in column_row
+                            if re.fullmatch(r"dynamic", word[4], re.IGNORECASE)), None)
+            static = next((word for word in column_row
+                          if re.fullmatch(r"static", word[4], re.IGNORECASE)), None)
+            if not dynamic or not static or center(dynamic) >= center(static):
+                continue
+            divider = (center(dynamic) + center(static)) / 2
+            values = []
+            for data_index in range(column_index + 1, min(column_index + 30, len(rows))):
+                data = rows[data_index]
+                numeric = [(word, value) for _, word, value in numeric_words(data)
+                           if center(word) < divider]
+                if not numeric:
+                    break
+                word, value = min(numeric, key=lambda item: abs(center(item[0]) - center(dynamic)))
+                if abs(center(word) - center(dynamic)) > 32:
+                    break
+                values.append((value, word, data_index))
+            if values:
+                value, word, data_index = max(values, key=lambda item: item[0])
+                word_index = next(index for index, item in enumerate(rows[data_index])
+                                  if item is word)
+                return value, load_unit, word, data_index, word_index
+    return None
+
+
+def _part_specific_pressure_ranges(row):
+    """Yield pressure endpoints printed beside a model identifier in a table row."""
+    units = {unit.casefold(): unit for unit in UNITS if UNITS[unit][0] == "Pa"}
+    anchors = [(index, word, part) for index, word in enumerate(row)
+               if re.fullmatch(r"\d{3,}[A-Z]{2,}", word[4], re.IGNORECASE)
+               and (part := _part_code(word[4]))]
+    numbers = numeric_words(row)
+    for anchor_index, anchor, part in anchors:
+        next_anchor_x = min((center(word) for _, word, _ in anchors
+                             if center(word) > center(anchor)), default=float("inf"))
+        cells = [(index, word, value) for index, word, value in numbers
+                 if center(word) > center(anchor) + 2 and center(word) < next_anchor_x]
+        for low_cell, high_cell in zip(cells, cells[1:]):
+            low_index, low_word, low = low_cell
+            high_index, high_word, high = high_cell
+            low_unit = next(((index, units[word[4].casefold()])
+                             for index, word in enumerate(row)
+                             if low_index < index < high_index
+                             and word[4].casefold() in units), None)
+            high_unit = next(((index, units[word[4].casefold()])
+                              for index, word in enumerate(row)
+                              if index > high_index and center(word) < next_anchor_x
+                              and word[4].casefold() in units), None)
+            if not low_unit or not high_unit:
+                continue
+            between = " ".join(word[4] for word in row[low_unit[0] + 1:high_index])
+            if not re.search(r"\bto\b", between, re.IGNORECASE) or low > high:
+                continue
+            yield (part, low, low_unit[1], low_word, low_index,
+                   high, high_unit[1], high_word, high_index)
+            break
+
+
 def native_table_extract(page, schema):
     rows = word_rows(page.native_words)
     part_anchors = _part_anchors(rows)
     variant_ends = _variant_section_ends(rows, part_anchors)
     found = {}
+    maxon_candidates, _ = _maxon_winding_columns(page, rows, schema)
+    for name, values in maxon_candidates.items():
+        found.setdefault(name, []).extend(values)
 
-    def add(name, value, unit, header, word, row, column, *, column_bound=False, parts=None):
+    def add(name, value, unit, header, word, row, column, *, column_bound=False,
+            document_identity_bindable=False, parts=None):
         quote = word[4]
         box = tuple(float(x) for x in word[:4])
         geometric_parts = parts is None
@@ -355,9 +546,28 @@ def native_table_extract(page, schema):
                                 for anchor_row, _, _, anchor_part, is_variant in part_anchors)
             page.table_cells[key] = {"text": quote, "header": header, "part": part,
                                      "number": value, "variant_bound": variant_bound,
-                                     "column_bound": column_bound and bool(part)}
+                                     "column_bound": column_bound and bool(part),
+                                     "document_identity_bindable": document_identity_bindable}
             found.setdefault(name, []).append(Candidate(value=value, unit=unit, source=Evidence(
                 page=page.number, quote=quote, context=header, part=part, table_cell=key, bbox=box)))
+
+    if "force" in schema["properties"]:
+        maximum_load = _maximum_dynamic_load(rows)
+        if maximum_load:
+            value, unit, word, row_index, column_index = maximum_load
+            add("force", value, unit, "Dynamic Load (lbs)", word,
+                row_index, column_index, document_identity_bindable=True)
+
+    if {"pressure_range_min", "pressure_range_max"} <= schema["properties"].keys():
+        for row_index, row in enumerate(rows):
+            for part, low, low_unit, low_word, low_column, high, high_unit, high_word, high_column in \
+                    _part_specific_pressure_ranges(row):
+                add("pressure_range_min", low, low_unit,
+                    f"Pressure range minimum {low_unit}", low_word, row_index, low_column,
+                    parts=[part])
+                add("pressure_range_max", high, high_unit,
+                    f"Pressure range maximum {high_unit}", high_word, row_index, high_column,
+                    parts=[part])
 
     stock_rows = _stock_columns(rows) if "Stock program" in page.text else {}
     for row_index, row in enumerate(rows):

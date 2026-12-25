@@ -2,11 +2,13 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-type Job = { id: string; filename: string; status: string; error: string | null; selected_part?: string | null; schema: { properties: Record<string, { description?: string; type: string | string[] }> } };
+type Job = { id: string; filename: string; status: string; error: string | null; selected_part?: string | null; schema: { "x-execution-mode"?: string; properties: Record<string, { description?: string; type: string | string[] }> } };
 type Source = { page: number; quote: string; context?: string | null; part?: string | null };
 type CandidateOption = { id: string; value: number | string; raw: { source: Source | null } };
 type Field = { value: number | string | null; unit: string | null; raw: { source: Source | null } | null; candidate_id?: string | null; candidates?: CandidateOption[]; issues: string[]; reviewed?: boolean };
-type Result = { revision: number; fields: Record<string, Field>; pages: number; requested_part?: string | null; detected_parts?: string[]; requires_part_selection?: boolean; requested_part_found?: boolean; warnings?: { page: number; route: string; error: string }[] };
+type VisionSuggestion = { field: string; value: number | string; unit: string | null; quote: string | null; part: string | null; page: number; model: string; reason: string };
+type Routing = { mode: string; vision_model: string | null; vision_requests: number; vision_cache_hits: number; vision_cost_usd: number | null; vision_suggestions: VisionSuggestion[] };
+type Result = { revision: number; fields: Record<string, Field>; pages: number; pages_processed?: number; pages_truncated?: boolean; requested_part?: string | null; detected_parts?: string[]; requires_part_selection?: boolean; variant_selection_unverified?: boolean; requested_part_found?: boolean; warnings?: { page: number; route: string; error: string }[]; routing?: Routing };
 
 async function request(path: string, options?: RequestInit) {
   const response = await fetch("/api/" + path, options);
@@ -25,6 +27,7 @@ export default function Home() {
   const [latestRevision, setLatestRevision] = useState(0);
   const [page, setPage] = useState(1);
   const [template, setTemplate] = useState("motor");
+  const [executionMode, setExecutionMode] = useState("minimum_cost");
   const [partNumber, setPartNumber] = useState("");
   const [reviewPart, setReviewPart] = useState("");
   const [schema, setSchema] = useState("");
@@ -99,6 +102,7 @@ export default function Home() {
           const body = new FormData();
           body.append("file", file);
           body.append("template_name", template);
+          body.append("execution_mode", executionMode);
           if (partNumber.trim()) body.append("selected_part", partNumber.trim());
           if (schema.trim()) body.append("custom_schema", schema);
           submitted.push(await request("documents", { method: "POST", body }));
@@ -187,6 +191,15 @@ export default function Home() {
         <select value={template} onChange={e => setTemplate(e.target.value)}>
           <option value="motor">Motor</option><option value="actuator">Actuator</option><option value="sensor">Sensor</option>
         </select>
+        <label>Extraction mode
+          <select value={executionMode} onChange={e => setExecutionMode(e.target.value)}>
+            <option value="minimum_cost">Minimum cost · local only</option>
+            <option value="minimum_latency">Minimum latency · one OpenRouter page</option>
+            <option value="balanced">Balanced · selective OpenRouter fallback</option>
+            <option value="maximum_accuracy">Maximum accuracy · up to five OpenRouter pages</option>
+          </select>
+        </label>
+        {executionMode !== "minimum_cost" && <small>Relevant page images may be sent to OpenRouter for vision extraction.</small>}
         <label>Part number (optional, applies to each selected file)
           <input value={partNumber} onChange={e => setPartNumber(e.target.value)} placeholder="For example, 110BLF" maxLength={100} />
         </label>
@@ -210,14 +223,28 @@ export default function Home() {
       {current.status !== "completed" && <p>{current.status}{current.error ? " — " + current.error : ""}</p>}
       {current.status === "failed" && <button disabled={busy} onClick={() => void retry(current.id)}>Retry document</button>}
       {result && <>
+        {!!result.detected_parts?.length && <label>Detected part or winding
+          <select aria-label="Detected part or winding" value={result.detected_parts.includes(reviewPart) ? reviewPart : ""} disabled={busy || result.revision !== latestRevision} onChange={e => setReviewPart(e.target.value)}>
+            <option value="">Select a detected part or winding</option>
+            {result.detected_parts.map(part => <option key={part} value={part}>{part}</option>)}
+          </select>
+        </label>}
         <label>Part number for this document
           <input list="detected-part-options" value={reviewPart} disabled={busy || result.revision !== latestRevision} onChange={e => setReviewPart(e.target.value)} placeholder="Select or enter the exact model" />
           <datalist id="detected-part-options">{result.detected_parts?.map(part => <option key={part} value={part} />)}</datalist>
         </label>
         <button disabled={busy || (reviewPart.trim() || "") === (current.selected_part || "")} onClick={() => void reprocessPart()}>Reprocess for this part</button>
         {!!result.warnings?.length && <p className="warning">Some extraction routes failed. Review the affected pages: {result.warnings.map(w => `Page ${w.page} (${w.route})`).join(", ")}</p>}
+        {result.pages_truncated && <p className="warning">Extraction covered the first {result.pages_processed} of {result.pages} pages. The full document remains available for review.</p>}
+        {result.routing && <p className="route-summary">Mode: {result.routing.mode.replaceAll("_", " ")} · Vision requests: {result.routing.vision_requests}{result.routing.vision_cache_hits ? ` · Reused: ${result.routing.vision_cache_hits}` : ""}{result.routing.vision_model ? ` · ${result.routing.vision_model}` : ""}{result.routing.vision_cost_usd !== null ? ` · $${result.routing.vision_cost_usd.toFixed(6)}` : ""}</p>}
+        {!!result.routing?.vision_suggestions.length && <div className="field"><strong>Unverified vision suggestions</strong><small>Review the page evidence before saving a suggestion.</small>{result.routing.vision_suggestions.map((suggestion, index) => <button type="button" className="citation" key={`${suggestion.field}-${suggestion.page}-${index}`} disabled={result.revision !== latestRevision} onClick={() => {
+          setEdits(old => ({ ...old, [suggestion.field]: String(suggestion.value) }));
+          setCandidateIds(old => { const next = { ...old }; delete next[suggestion.field]; return next; });
+          setPage(suggestion.page);
+        }}>Use unverified suggestion · {current.schema.properties[suggestion.field]?.description || suggestion.field}: {suggestion.value} {suggestion.unit || ""} · Page {suggestion.page} · {suggestion.part || "part not identified"} · {suggestion.quote || "No quote returned"}</button>)}</div>}
         {result.requested_part && result.requested_part_found === false && <p className="warning">The requested part was not found in this PDF. Check the part number and re-upload if needed.</p>}
-        {result.requires_part_selection && <p className="warning">This PDF contains multiple part identifiers. Choose a part for this upload to avoid merging specifications across variants.</p>}
+        {result.requires_part_selection && <p className="warning">This PDF has variant specifications. Choose an exact model before using values from those table rows.</p>}
+        {result.variant_selection_unverified && <p className="warning">The selected model could not be tied to the variant table columns. Values from those rows remain unaccepted until their column is verified.</p>}
         <div className="toolbar">
           <label>Revision <select value={result.revision} disabled={busy} onChange={e => void showRevision(Number(e.target.value))}>
             {Array.from({ length: latestRevision }, (_, i) => latestRevision - i).map(n => <option key={n} value={n}>{n}{n === latestRevision ? " (latest)" : ""}</option>)}

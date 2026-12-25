@@ -1,80 +1,48 @@
 # Datasheet Parser
 
-Datasheet Parser turns engineering datasheets into reviewable specifications with
-page citations. It runs locally with a web interface, an API, PostgreSQL, Redis,
-and a Celery worker. Searchable PDFs use native text and table geometry.
-Scanned pages and images use local PaddleOCR. No hosted inference API is required.
+Datasheet Parser turns motor, actuator, and sensor PDFs into specifications a
+person can review. It keeps a citation with each accepted value, supports part
+selection and correction history, and exports JSON or CSV. Local extraction is
+the default. OpenRouter vision is an optional fallback for selected modes.
 
-## Start
+![Datasheet Parser review screen](docs/images/datasheet-parser-review.png)
 
-Install Docker Desktop with Compose, then run
+## Try the app
+
+Start the local stack with Docker Compose:
 
 ```sh
 ./scripts/start-local.sh
 ```
 
-Open [the review interface](http://localhost:3000) or
-[API documentation](http://localhost:8000/docs). The first OCR job may download
-model weights into Docker volumes and can take much longer than a searchable
-PDF. The worker is limited to five CPUs and five numerical threads. It reuses
-lightweight processes and recycles them after 25 tasks or when memory exceeds
-1,500,000 KiB. This limit is checked after a task finishes.
+Open [the review app](http://localhost:3000). Upload one of the bundled files in
+[`examples/demo/`](examples/demo/), choose its matching template, then open the
+completed result to inspect values and page citations. Change a value and save
+to create a revision. Export the reviewed result as JSON or CSV. The demo uses
+synthetic PDFs and needs no API key.
 
-Upload the synthetic files in `examples/demo/` to try the app without external
-datasheets. Choose the matching motor, actuator, or sensor template. Select a
-part number when a datasheet covers multiple products or variants. Datasheet Parser
-keeps alternative table values available and abstains when the selected part
-does not resolve a single value. Select a completed document to inspect its
-citation and page preview. Edit a field and save to create a revision. The
-revision selector opens earlier versions.
-Export a single document as JSON or CSV, or export completed documents as a
-batch CSV. Custom JSON schemas may specify `description`, `x-unit`, and
-`required` fields.
+The local app stores documents and revisions in Docker volumes. `docker compose
+down` keeps that data. `docker compose down -v` deletes it.
 
-Uploads support PDF, PNG, and JPEG, up to 25 MiB and 30 pages per file.
-The local stack stores files and revisions in named volumes.
+## How it works
 
-```sh
-docker compose ps
-docker compose logs -f worker beat
-docker compose down
-```
+- PyMuPDF reads searchable text and table geometry. Local OCR handles scans.
+- Part and winding selection bind candidates to the right product variant.
+- Field values are checked against page evidence, units, and the selected part.
+- Review corrections become revisions with stable candidate IDs and citations.
+- OpenRouter vision can propose values for unresolved fields. The same evidence
+  checks apply, and unverified proposals stay visible as suggestions.
 
-The last command retains data. The `-v` option deletes the stack's volumes,
-including stored documents. After changing Python code, restart the API,
-worker, and Beat. Rebuild when dependencies or frontend code change.
+The app accepts PDF, PNG, and JPEG uploads up to 25 MiB and 100 pages. It
+extracts the first 30 pages by default and reports when a file is longer. The
+Python API, CLI, Celery worker, and Next.js interface share the same pipeline.
+The stack includes FastAPI, PostgreSQL, Redis, PyMuPDF, Tesseract, PaddleOCR,
+React, TypeScript, and Docker Compose.
 
-## API
+## Verify it
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| GET | `/v1/templates` | Built-in schemas |
-| POST | `/v1/documents` | Multipart upload with `file`, `template_name`, optional `custom_schema` and `selected_part` |
-| GET | `/v1/documents` | List jobs |
-| GET | `/v1/documents/{id}` | Job status |
-| GET | `/v1/documents/{id}/result` | Latest result |
-| GET | `/v1/documents/{id}/pages/{page}` | One-based page preview |
-| GET | `/v1/documents/{id}/revisions/{number}` | Earlier result |
-| PUT | `/v1/documents/{id}/part` | Select a part number and reprocess the document |
-| PUT | `/v1/documents/{id}/corrections` | Save a revision with `revision`, `values`, and optional exact `candidate_ids` |
-| POST | `/v1/documents/{id}/retry` | Retry a failed job |
-| GET | `/v1/documents/{id}/export?format=csv` | Single CSV or JSON export |
-| GET | `/v1/batch/export?ids=...` | Batch CSV with repeated `ids` |
-
-```sh
-curl -F file=@examples/demo/motor.pdf -F template_name=motor http://localhost:8000/v1/documents
-```
-
-Jobs are persisted before dispatch. Beat retries queued jobs and recovers
-expired worker leases. A stale worker cannot overwrite a replacement's result.
-The lease lasts ten minutes and renews during processing.
-
-When a field has several candidates, the review UI shows the value's part and
-source evidence. Corrections can include the candidate's stable `id` in
-`candidate_ids` so the saved revision keeps the exact citation chosen by the
-reviewer. Reprocessing a document for a different part appends a new revision.
-
-## Verification
+Install the Python and frontend dependencies, then run the unit suite, build,
+and Compose validation:
 
 ```sh
 python3 -m venv .venv
@@ -85,26 +53,42 @@ python -m pytest -q
 docker compose config --quiet
 ```
 
-## Benchmark snapshot
+The real-data browser suite uses an isolated Docker Compose project and an
+offline OpenRouter-compatible stub. It uploads motor, actuator, sensor, and
+image-only scan fixtures, checks citations and part warnings, saves a
+correction, and reads JSON and CSV exports. It does not need an OpenRouter key.
+Install Playwright Chromium once, then run:
 
-Datasheet Parser was compared with Gemini 3.1 Flash-Lite through OpenRouter on
-two sets of 24 searchable motor datasheets. Each PDF had one selected motor and
-four reviewed values: voltage, speed, torque, and current. Both systems received
-the same PDF, selected model, and requested fields.
+```sh
+(cd frontend && npx playwright install chromium)
+./scripts/test_e2e.sh
+```
 
-| Cohort | Datasheet Parser | Gemini 3.1 Flash-Lite | Median PDF-to-CSV |
-| --- | ---: | ---: | ---: |
-| FAULHABER | 96/96 correct | 96/96 correct | 1.05 s vs. 2.79 s |
-| Fresh Maxon | 92/96 correct | 90/96 correct | 1.05 s vs. 2.58 s |
+The separate live-provider check is opt-in and uses the configured shared spend
+ledger:
 
-The Maxon run's local median was 59% lower. Hosted API charges were about
-$0.05 for that cohort; the FAULHABER cohort cost about $0.06. These are narrow
-single-manufacturer evaluations of searchable PDFs. They do not establish
-performance on scans, other manufacturers, or arbitrary document types. Local
-hardware, electricity, and engineering time are excluded from the cost figures.
+```sh
+./scripts/test_live_vision.sh
+```
 
-## Licensing
+## Benchmark evidence
 
-Datasheet Parser is distributed under AGPL-3.0. PyMuPDF offers AGPL and commercial
-licenses. Datasheets remain the property of their owners. Review each source's
-terms before redistributing its contents.
+The repository includes 30 hash-pinned manufacturer PDFs across motors,
+actuators, and sensors. The current 18-document regression cohort has 101
+labels, including 68 values present in the sources. The local pipeline matched
+all 68 present values and citations, left all 33 absent values blank, and made
+no false fills or wrong-part accepts. Three documents reached the shared
+10-page cap. This cohort informed parser and annotation fixes, so it is
+regression coverage rather than an independent accuracy evaluation.
+
+See [`benchmarks/README.md`](benchmarks/README.md) for the comparison and exact
+reproduction command. The benchmark is local-only by default in the documented
+command and makes no provider requests. See
+[`docs/real-data-demo.md`](docs/real-data-demo.md) for a manual
+walkthrough of review and export on real datasheets.
+
+## License
+
+Datasheet Parser is distributed under AGPL-3.0. PyMuPDF offers AGPL and
+commercial licenses. Manufacturer datasheets remain the property of their
+owners; check source terms before redistributing them.

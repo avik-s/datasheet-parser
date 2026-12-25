@@ -1,0 +1,17 @@
+services:
+  vision_stub:
+    image: python:3.12-alpine
+    command: ["python", "/mock/mock_openrouter_provider.py"]
+    volumes:
+      - ./scripts/mock_openrouter_provider.py:/mock/mock_openrouter_provider.py:ro
+    expose:
+      - "8081"
+  worker:
+    environment:
+      OPENROUTER_API_KEY: e2e-stub-key
+      SCHEMATICAI_VISION_MODEL: openrouter/free
+      SCHEMATICAI_OPENROUTER_URL: http://vision_stub:8081/api/v1/chat/completions
+      SCHEMATICAI_VISION_ALLOW_PAID: "false"
+    depends_on:
+      vision_stub:
+        condition: service_started

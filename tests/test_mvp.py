@@ -49,6 +49,23 @@ def test_text_pipeline_and_evidence(pdf):
     assert result["attempts"][0]["route"] == "text"
 
 
+def test_pipeline_caps_a_long_datasheet_during_page_loading(tmp_path):
+    path = tmp_path / "long-datasheet.pdf"
+    with pymupdf.open() as document:
+        for number in range(35):
+            document.new_page().insert_text((72, 72), f"Datasheet page {number + 1}")
+        document.save(path)
+
+    pages = read_pages(path, lazy_images=True, max_pages=2)
+    result = Pipeline().run(path, template("motor"), fixed="text", max_pages=2)
+
+    assert len(pages) == 2
+    assert result["pages"] == 35
+    assert result["pages_processed"] == 2
+    assert result["source_pages"] == 35
+    assert result["pages_truncated"] is True
+
+
 def test_upload_survives_broker_failure_and_is_recoverable(client, pdf, monkeypatch):
     from datasheet_parser import tasks
     def fail_enqueue(job_id):
@@ -60,6 +77,31 @@ def test_upload_survives_broker_failure_and_is_recoverable(client, pdf, monkeypa
     assert job_id in storage.recover()
     assert storage.claim(job_id, "first")
     assert not storage.claim(job_id, "duplicate")
+
+
+def test_upload_persists_execution_mode_and_defaults_to_local(client, pdf, monkeypatch):
+    monkeypatch.setattr(api, "enqueue_after_commit", lambda job_id: None)
+    balanced = client.post(
+        "/v1/documents",
+        data={"template_name": "motor", "execution_mode": "balanced"},
+        files={"file": ("motor.pdf", pdf.read_bytes(), "application/pdf")},
+    )
+    local = client.post(
+        "/v1/documents",
+        data={"template_name": "motor"},
+        files={"file": ("motor.pdf", pdf.read_bytes(), "application/pdf")},
+    )
+    invalid = client.post(
+        "/v1/documents",
+        data={"template_name": "motor", "execution_mode": "unbounded"},
+        files={"file": ("motor.pdf", pdf.read_bytes(), "application/pdf")},
+    )
+
+    assert balanced.status_code == 202
+    assert balanced.json()["schema"]["x-execution-mode"] == "balanced"
+    assert local.status_code == 202
+    assert local.json()["schema"]["x-execution-mode"] == "minimum_cost"
+    assert invalid.status_code == 422
 
 
 def test_expired_worker_lease_requeues_and_manual_retry_dispatches(client, pdf, monkeypatch):
@@ -159,6 +201,29 @@ def test_upload_persists_requested_part_and_correction_candidate_identity(client
     assert field["raw"]["source"]["quote"] == "Rated voltage: 24 V"
 
 
+def test_variant_tables_do_not_auto_accept_unbound_cells():
+    from datasheet_parser.part_binding import detect_parts
+    from datasheet_parser.engines.native_tables import _part_code
+    from datasheet_parser.engines.extractors import match_fields
+    from datasheet_parser.part_binding import bind_candidates, has_unbound_variant_candidates
+    from datasheet_parser.specs import Page, table_row_values
+
+    assert "L12" in detect_parts("Miniature Linear Motion Series L12")
+    assert _part_code("14mm/s") is None
+    values = table_row_values("Stroke Option 10 mm 30mm 50mm 100mm", "Stroke", "mm")
+    assert values == [(10.0, "mm"), (30.0, "mm"), (50.0, "mm"), (100.0, "mm")]
+
+    page = Page(1, "L12\nStroke Option 10 mm 30mm 50mm 100mm", b"", 600, 800, {})
+    candidates = match_fields(page.text, 1, template("actuator"))
+    assert has_unbound_variant_candidates(candidates)
+    result = validate_candidates(template("actuator"), candidates, [page])
+    selected = bind_candidates(candidates, ["L12"], "L12", [page])
+    selected_result = validate_candidates(template("actuator"), selected, [page])
+
+    assert result["stroke"].value is None
+    assert selected_result["stroke"].value is None
+
+
 def test_part_selection_requeues_job_and_creates_a_new_revision(client, pdf, monkeypatch):
     queued = []
     monkeypatch.setattr(api, "enqueue_after_commit", queued.append)
@@ -232,11 +297,24 @@ def test_temperature_range_and_table_header():
     fields = validate_candidates(template("sensor"), candidates, [page])
     assert fields["temperature_min"].value == -10
     assert fields["temperature_max"].value == 50
-
     page.text += "\nRated voltage (V)\n24"
     candidate = Candidate(value=24, unit="V", source=Evidence(page=1, quote="Rated voltage (V)\n24"))
     fields = validate_candidates(template("motor"), {"rated_voltage": [candidate]}, [page])
     assert fields["rated_voltage"].value == 24
+
+
+def test_worker_attempt_logs_omit_extracted_values_and_quotes():
+    from datasheet_parser.tasks import safe_attempt_summary
+
+    attempts = [{"page": 1, "route": "vision", "seconds": .1,
+                 "model": "test-model", "values": {"rated_voltage": 24},
+                 "usage": {"cost_usd": .001, "generation_id": "private-id"},
+                 "validation_issues": {"rated_voltage": ["bad"]}}]
+
+    summary = safe_attempt_summary(attempts)
+
+    assert summary == [{"page": 1, "route": "vision", "seconds": .1,
+                        "model": "test-model", "usage": {"cost_usd": .001}}]
 
 
 def test_fallback_preserves_conflicting_values(pdf):
@@ -275,6 +353,43 @@ def test_vision_quote_accepts_pdf_line_wrapping():
     assert validate_candidates(template("motor"), {"rated_voltage": [candidate]}, [page])["rated_voltage"].value == 12
 
 
+def test_alternate_scan_ocr_keeps_temperature_sign_conflict_for_review():
+    from datasheet_parser.engines.extractors import merge_alternate_ocr_candidates
+    from datasheet_parser.specs import Page
+
+    positive = Candidate(value=40, unit="°C", source=Evidence(
+        page=1, quote="Operating Temperature Ta 40 to +125 °C"))
+    negative = Candidate(value=-40, unit="°C", source=Evidence(
+        page=1, quote="Operating Temperature Ta —40 to +125 °C"))
+    candidates = merge_alternate_ocr_candidates(
+        {"temperature_min": [positive]}, {"temperature_min": [negative]})
+    page = Page(1, positive.source.quote + "\n" + negative.source.quote, b"", 1, 1, {})
+
+    result = validate_candidates(template("sensor"), candidates, [page], prefer_supported=True)
+
+    assert result["temperature_min"].value is None
+    assert len(result["temperature_min"].candidates) == 2
+
+
+def test_alternate_scan_ocr_preserves_conflicting_temperature_signs():
+    from datasheet_parser.engines.extractors import merge_alternate_ocr_candidates
+    from datasheet_parser.specs import Page
+
+    positive = Candidate(value=40, unit="°C", source=Evidence(
+        page=1, quote="Operating Temperature Ta 40 to +125 °C"))
+    negative = Candidate(value=-40, unit="°C", source=Evidence(
+        page=1, quote="Operating Temperature Ta —40 to +125 °C"))
+    candidates = merge_alternate_ocr_candidates(
+        {"temperature_min": [positive]}, {"temperature_min": [negative]})
+    page = Page(1, positive.source.quote + "\n" + negative.source.quote, b"", 1, 1, {})
+
+    result = validate_candidates(template("sensor"), candidates, [page], prefer_supported=True)
+
+    assert result["temperature_min"].value is None
+    assert len(result["temperature_min"].candidates) == 2
+    assert result["temperature_max"].value is None
+
+
 def test_valid_evidence_survives_an_unsupported_alternative():
     from datasheet_parser.specs import Page
 
@@ -309,6 +424,46 @@ def test_table_cell_requires_matching_header_and_unit():
     assert validate_candidates(template("motor"), {"rated_voltage": [candidate]}, [page])["rated_voltage"].value is None
 
 
+def test_vision_variant_proposal_requires_matching_local_part_cell():
+    from datasheet_parser.pipeline import restrict_variant_vision_candidates
+    from datasheet_parser.engines.vision import VisionItem
+
+    schema = template("motor")
+    model_candidate = VisionItem("rated_voltage", 24, "V", "Rated voltage: 24 V", "M24").candidate(1)
+    wrong_value = VisionItem("rated_voltage", 48, "V", "Rated voltage: 48 V", "M24").candidate(1)
+    other_part = Candidate(value=24, unit="V", source=Evidence(
+        page=1, quote="24", context="Rated voltage V", table_cell=(0, 1, 1), part="M48"))
+    selected_part = Candidate(value=24, unit="V", source=Evidence(
+        page=1, quote="24", context="Rated voltage V", table_cell=(0, 1, 2), part="M24"))
+
+    matching = restrict_variant_vision_candidates(
+        {"rated_voltage": [model_candidate]}, {"rated_voltage": [selected_part]}, schema, "M24")
+    wrong = restrict_variant_vision_candidates(
+        {"rated_voltage": [wrong_value]}, {"rated_voltage": [selected_part]}, schema, "M24")
+    wrong_part = restrict_variant_vision_candidates(
+        {"rated_voltage": [model_candidate]}, {"rated_voltage": [other_part]}, schema, "M24")
+
+    assert matching["rated_voltage"] == [selected_part]
+    assert wrong == {}
+    assert wrong_part == {}
+
+
+def test_vision_variant_restriction_reconciles_numeric_string_with_local_candidate():
+    from datasheet_parser.pipeline import restrict_variant_vision_candidates
+    from datasheet_parser.engines.vision import VisionItem
+
+    schema = template("sensor")
+    proposal = VisionItem("temperature_min", "-40", " °C ",
+                          "Operating Temperature -40 to +125", "MPX5700").candidate(1)
+    local = Candidate(value=-40, unit="°C", source=Evidence(
+        page=1, quote="Operating Temperature Ta —40 to +125 °C", part="MPX5700"))
+
+    restricted = restrict_variant_vision_candidates(
+        {"temperature_min": [proposal]}, {"temperature_min": [local]}, schema, "MPX5700")
+
+    assert restricted["temperature_min"] == [local]
+
+
 
 
 def test_grouped_numbers_and_celsius_ranges():
@@ -324,11 +479,173 @@ def test_grouped_numbers_and_celsius_ranges():
 
 
 
-def test_pipeline_rejects_vision_route(pdf):
+def test_pipeline_accepts_supported_vision_result_without_network(pdf, monkeypatch):
+    from datasheet_parser.engines.vision import VisionItem, VisionReply
+
     pipeline = Pipeline()
-    assert not hasattr(pipeline, "vision")
+
+    class LocalVision:
+        def extract(self, page, schema, field_names, selected_part=None, cache_dir=None,
+                    timeout_seconds=None, remaining_budget_usd=None):
+            item = VisionItem("rated_voltage", 24, "V", "Rated voltage: 24 V", None)
+            return VisionReply([item], {"cost_usd": 0.0}, "mock-vision", .01, False)
+
+    pipeline.vision = LocalVision()
+    result = pipeline.run(pdf, template("motor"), fixed="vision")
+    assert result["fields"]["rated_voltage"]["value"] == 24
+    assert result["routing"]["vision_requests"] == 1
+    assert result["attempts"][0]["route"] == "vision"
+
+
+def test_pipeline_does_not_count_cached_vision_reply_as_provider_request(pdf):
+    from datasheet_parser.engines.vision import VisionItem, VisionReply
+
+    class CachedVision:
+        def extract(self, page, schema, field_names, selected_part=None, cache_dir=None,
+                    timeout_seconds=None, remaining_budget_usd=None):
+            item = VisionItem("rated_voltage", 24, "V", "Rated voltage: 24 V", None)
+            return VisionReply([item], {"cost_usd": 0.0}, "mock-vision", 0.0, True)
+
+    pipeline = Pipeline()
+    pipeline.vision = CachedVision()
+    result = pipeline.run(pdf, template("motor"), fixed="vision")
+
+    assert result["routing"]["vision_requests"] == 0
+    assert result["routing"]["vision_cache_hits"] == 1
+
+
+def test_pipeline_counts_provider_request_that_returns_an_error(pdf):
+    from datasheet_parser.engines.vision import VisionError
+
+    class FailingVision:
+        def extract(self, page, schema, field_names, selected_part=None, cache_dir=None,
+                    timeout_seconds=None, remaining_budget_usd=None):
+            raise VisionError("OpenRouter vision request returned HTTP 429.", request_sent=True)
+
+    pipeline = Pipeline()
+    pipeline.vision = FailingVision()
+    result = pipeline.run(pdf, template("motor"), fixed="vision")
+
+    assert result["routing"]["vision_requests"] == 1
+    assert "HTTP 429" in result["warnings"][0]["error"]
+
+
+def test_balanced_vision_failure_preserves_local_value(tmp_path):
+    from datasheet_parser.engines.vision import VisionError
+
+    path = tmp_path / "local-value-and-missing-field.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((40, 50), "Rated voltage: 24 V")
+        page.insert_text((40, 70), "Rated torque")
+        doc.save(path)
+
+    class FailingVision:
+        calls = 0
+
+        def extract(self, page, schema, field_names, selected_part=None, cache_dir=None,
+                    timeout_seconds=None, remaining_budget_usd=None):
+            self.calls += 1
+            raise VisionError("OpenRouter vision request returned HTTP 503.", request_sent=True)
+
+    pipeline = Pipeline()
+    vision = FailingVision()
+    pipeline.vision = vision
+    result = pipeline.run(path, template("motor"), mode="balanced")
+
+    assert vision.calls == 1
+    assert result["routing"]["vision_requests"] == 1
+    assert result["fields"]["rated_voltage"]["value"] == 24
+    assert any("HTTP 503" in warning["error"] for warning in result["warnings"])
+
+
+@pytest.mark.parametrize("fixed,mode", [("vision", "minimum_cost"), (None, "balanced")])
+def test_image_only_scan_reaches_vision_after_ocr_failure(tmp_path, fixed, mode):
+    from datasheet_parser.engines.vision import VisionItem, VisionReply
+
+    searchable = tmp_path / "searchable.pdf"
+    with pymupdf.open() as source:
+        source.new_page().insert_text((72, 72), "Rated voltage: 24 V")
+        searchable.write_bytes(source.tobytes())
+    with pymupdf.open(searchable) as source:
+        scan_png = source[0].get_pixmap(matrix=pymupdf.Matrix(2, 2)).tobytes("png")
+    scan_path = tmp_path / "scan.pdf"
+    with pymupdf.open() as scan:
+        page = scan.new_page()
+        page.insert_image(page.rect, stream=scan_png)
+        scan.save(scan_path)
+
+    pipeline = Pipeline()
+
+    def fail_ocr(page, schema, corrupted=None, force_paddle=False):
+        raise RuntimeError("OCR model unavailable")
+
+    class LocalVision:
+        def extract(self, page, schema, field_names, selected_part=None, cache_dir=None,
+                    timeout_seconds=None, remaining_budget_usd=None):
+            item = VisionItem("rated_voltage", 24, "V", "Rated voltage: 24 V", None)
+            return VisionReply([item], {"cost_usd": 0.0}, "mock-vision", .01, False)
+
+    pipeline.ocr.extract = fail_ocr
+    pipeline.vision = LocalVision()
+    result = pipeline.run(scan_path, template("motor"), fixed=fixed, mode=mode)
+
+    assert result["routing"]["vision_requests"] == 1
+    assert result["fields"]["rated_voltage"]["value"] is None
+    assert result["routing"]["vision_suggestions"][0]["value"] == 24
+    assert any(warning["route"] == "ocr" for warning in result["warnings"])
+
+
+def test_balanced_vision_keeps_rendered_scan_after_ocr_returns_empty(tmp_path):
+    from datasheet_parser.engines.vision import OpenRouterVisionEngine, VisionReply
+    from datasheet_parser.specs import Page
+
+    searchable = tmp_path / "searchable.pdf"
+    with pymupdf.open() as source:
+        page = source.new_page()
+        page.insert_text((72, 72), "Unrecognized scan text")
+        searchable.write_bytes(source.tobytes())
+    with pymupdf.open(searchable) as source:
+        scan_png = source[0].get_pixmap(matrix=pymupdf.Matrix(2, 2)).tobytes("png")
+    scan_path = tmp_path / "scan.pdf"
+    with pymupdf.open() as scan:
+        page = scan.new_page()
+        page.insert_image(page.rect, stream=scan_png)
+        scan.save(scan_path)
+
+    pipeline = Pipeline()
+
+    def empty_ocr(page, schema, corrupted=None, force_paddle=False):
+        return {}, Page(page.number, "unrecognized scan text", page.image,
+                        page.width, page.height, page.features)
+
+    class LocalVision:
+        calls = 0
+
+        def extract(self, page, schema, field_names, selected_part=None, cache_dir=None,
+                    timeout_seconds=None, remaining_budget_usd=None):
+            self.calls += 1
+            payload = OpenRouterVisionEngine(api_key="test-key", model="openrouter/free")._payload(
+                page.image, page.number, schema, field_names, selected_part,
+            )
+            assert payload["messages"][0]["content"][1]["image_url"]["url"].startswith(
+                "data:image/jpeg;base64,"
+            )
+            return VisionReply([], {"cost_usd": 0.0}, "mock-vision", .01, False)
+
+    pipeline.ocr.extract = empty_ocr
+    vision = LocalVision()
+    pipeline.vision = vision
+    result = pipeline.run(scan_path, template("sensor"), selected_part="MPX5700", mode="balanced")
+
+    assert vision.calls == 1
+    assert result["routing"]["vision_requests"] == 1
+    assert not any(warning["route"] == "vision" for warning in result["warnings"])
+
+
+def test_pipeline_rejects_unknown_route(pdf):
     with pytest.raises(ValueError, match="Unknown route"):
-        pipeline.run(pdf, template("motor"), fixed="vision")
+        Pipeline().run(pdf, template("motor"), fixed="unknown")
 
 
 def test_sparse_overlay_on_scan_routes_to_ocr():
@@ -397,3 +714,56 @@ def test_clear_text_avoids_unnecessary_layout(pdf, monkeypatch):
     result = pipeline.run(pdf, template("motor"))
     assert result["fields"]["rated_voltage"]["value"] == 24
     assert [attempt["route"] for attempt in result["attempts"]] == ["text"]
+
+
+def test_scan_page_identity_is_detected_before_selected_part_filtering(pdf, monkeypatch):
+    from datasheet_parser.engines.vision import VisionItem, VisionReply
+    from datasheet_parser.specs import Page
+
+    text = ("MPX5700 SERIES\nMPX5700D\n"
+            "Operating Temperature Ta 40 to +125 °C\n"
+            "Operating Temperature Ta —40 to +125 °C")
+    features = {"text_density": 0.0, "image_coverage": 1.0,
+                "drawing_density": 0.0, "line_count": 0.0,
+                "page_area": 10000.0, "scan_contrast": 0.2}
+    page = Page(1, "", b"scan image", 100, 100, features)
+    monkeypatch.setattr("datasheet_parser.pipeline.read_pages", lambda *args, **kwargs: [page])
+
+    pipeline = Pipeline()
+
+    def extract_ocr(_, schema):
+        return match_fields(text, 1, schema), Page(1, text, b"scan image", 100, 100, features)
+
+    monkeypatch.setattr(pipeline.ocr, "extract", extract_ocr)
+
+    class LocalVision:
+        def extract(self, page, schema, field_names, selected_part=None, cache_dir=None,
+                    timeout_seconds=None, remaining_budget_usd=None):
+            items = [
+                VisionItem("temperature_min", -40, "°C",
+                           "Operating Temperature Ta —40 to +125 °C", "MPX5700"),
+                VisionItem("temperature_max", 125, "°C",
+                           "Operating Temperature Ta —40 to +125 °C", "MPX5700"),
+            ]
+            return VisionReply(items, {"cost_usd": 0.0}, "mock-vision", .01, False)
+
+    pipeline.vision = LocalVision()
+    result = pipeline.run(pdf, template("sensor"), selected_part="MPX5700", mode="balanced")
+
+    assert result["detected_parts"] == ["MPX5700", "MPX5700D"]
+    assert result["fields"]["temperature_min"]["value"] == -40
+    assert result["fields"]["temperature_max"]["value"] == 125
+    assert result["routing"]["vision_requests"] == 1
+
+
+def test_sensor_operating_range_keeps_temperature_and_pressure_ranges_together():
+    from datasheet_parser.specs import Page
+    page = Page(2, "BMP390\nOperating range\n-40 ‒ +85 °C, 300‒1250 hPa", b"", 100, 100, {})
+    candidates = match_fields(page.text, page.number, template("sensor"))
+    fields = validate_candidates(template("sensor"), candidates, [page])
+
+    assert fields["temperature_min"].value == -40
+    assert fields["temperature_max"].value == 85
+    assert fields["pressure_range_min"].value == 30_000
+    assert fields["pressure_range_max"].value == 125_000
+    assert fields["pressure_range_min"].raw.source.page == 2

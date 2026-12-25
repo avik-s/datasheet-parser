@@ -12,7 +12,7 @@ from datasheet_parser.specs import (
     Candidate, Evidence, INPUT_VOLTAGE, NUMBER, OCR_CELSIUS_RANGE, Page, RATED_VOLTAGE,
     TEMPERATURE_RANGE, UNITS,
     explicit_dimensions, explicit_rows, inline_unit_values, label_pattern, labels_for, normalize, parse_number, pressure_pairs,
-    table_row_values, table_scalar, temperature_pairs,
+    stroke_pairs, table_row_values, table_scalar, temperature_pairs,
 )
 
 
@@ -55,11 +55,16 @@ def scalar_range_follows(text: str, end: int, unit: str) -> bool:
 
 def bus_clock_frequency(text: str, start: int, end: int) -> bool:
     """Reject interface clock rates when a sensor frequency is requested."""
-    context = " ".join(text[max(0, start - 100):min(len(text), end + 30)].split())
+    # PDF text extraction can interleave table values and headings between the
+    # ``SCL`` label and its frequency row. Keep enough surrounding text to
+    # preserve that relationship after whitespace normalization.
+    context = " ".join(text[max(0, start - 300):min(len(text), end + 100)].split())
     return bool(re.search(
-        r"\b(?:scl|sda)\b.{0,60}\bfrequency\b|"
-        r"\b(?:serial\s+bus|i2c|smbus|bus\s+clock)\b.{0,80}\bfrequency\b|"
-        r"\bfrequency\b.{0,50}\b(?:scl|sda|i2c|smbus)\b",
+        r"\b(?:serial\s+bus\s+(?:active|inactive)|i2c|smbus|bus\s+clock)\b"
+        r".{0,240}\b(?:scl|sda)\b.{0,180}\bfrequency\b|"
+        r"\b(?:scl|sda)\b.{0,180}\bfrequency\b|"
+        r"\b(?:serial\s+bus|i2c|smbus|bus\s+clock)\b.{0,240}\bfrequency\b|"
+        r"\bfrequency\b.{0,80}\b(?:scl|sda|i2c|smbus)\b",
         context, re.IGNORECASE,
     ))
 
@@ -72,6 +77,8 @@ def match_fields(text: str, number: int, schema: dict) -> dict[str, list[Candida
                 source=Evidence(page=number, quote=match.group(0))))
     for name, unit, match, value in explicit_rows(text):
         if name in schema["properties"]:
+            if name == "stroke" and list(stroke_pairs(match.group(0))):
+                continue
             if name not in ("temperature_min", "temperature_max") and scalar_range_follows(
                     text, match.end(), unit):
                 continue
@@ -80,24 +87,43 @@ def match_fields(text: str, number: int, schema: dict) -> dict[str, list[Candida
     for name, prop in schema["properties"].items():
         label = prop.get("description", name.replace("_", " "))
         labels = "|".join(label_pattern(item) for item in labels_for(label))
-        for line in text.splitlines():
+        line_offset = 0
+        for line_with_ending in text.splitlines(keepends=True):
+            line = line_with_ending.rstrip("\r\n")
+            line_start = line_offset
+            line_offset += len(line_with_ending)
             if not re.match(r"(?:" + labels + r")(?!\w)", line.lstrip(), re.IGNORECASE):
                 continue
             scalar = (None if name in ("temperature_min", "temperature_max")
                       else table_scalar(line, label, prop.get("x-unit")))
+            if name == "stroke" and list(stroke_pairs(line)):
+                scalar = None
             if scalar:
                 value, unit = scalar
-                if name == "frequency" and bus_clock_frequency(line, 0, len(line)):
+                if name == "frequency" and bus_clock_frequency(
+                        text, line_start, line_start + len(line)):
                     continue
                 found.setdefault(name, []).append(Candidate(value=value, unit=unit,
                     source=Evidence(page=number, quote=line.strip())))
         if name not in ("temperature_min", "temperature_max", "pressure_range_min", "pressure_range_max"):
             for line in text.splitlines():
+                if name == "stroke" and list(stroke_pairs(line)):
+                    continue
+                if (name == "force" and re.search(r"\bpush\b", line, re.IGNORECASE)
+                        and re.search(r"\bpull\b", line, re.IGNORECASE)):
+                    continue
                 for value, unit in table_row_values(line, label, prop.get("x-unit")):
                     found.setdefault(name, []).append(Candidate(
                         value=value, unit=unit, source=Evidence(page=number, quote=line.strip())))
         for match, value, unit in (() if name in ("length", "width", "height") else
                                    inline_unit_values(text, label, prop.get("x-unit"))):
+            line_start = text.rfind("\n", 0, match.start()) + 1
+            line_end = text.find("\n", match.end())
+            line = text[line_start:] if line_end < 0 else text[line_start:line_end]
+            if name == "stroke" and list(stroke_pairs(line)):
+                continue
+            if len(table_row_values(line, label, prop.get("x-unit"))) > 1:
+                continue
             if name not in ("temperature_min", "temperature_max", "pressure_range_min",
                             "pressure_range_max") and scalar_range_follows(
                     match.string, match.end(), unit):
@@ -135,6 +161,12 @@ def match_fields(text: str, number: int, schema: dict) -> dict[str, list[Candida
                     value=low if name.endswith("min") else high, unit=unit,
                     source=Evidence(page=number, quote=match.group(0).strip()),
                 ))
+        if name in ("stroke_min", "stroke_max"):
+            for match, low, high, unit in stroke_pairs(text):
+                found.setdefault(name, []).append(Candidate(
+                    value=low if name == "stroke_min" else high, unit=unit,
+                    source=Evidence(page=number, quote=match.group(0).strip()),
+                ))
         if name == "rated_voltage":
             for match in INPUT_VOLTAGE.finditer(text):
                 found.setdefault(name, []).append(Candidate(
@@ -157,6 +189,26 @@ def match_fields(text: str, number: int, schema: dict) -> dict[str, list[Candida
         pattern = (r"(?<!\w)" + labels + r"(?:\s*[:=]\s*|\s+(?:of|at)\s+|\s+)(" + NUMBER + r")\s*"
                    r"(gf\.cm|gf·cm|gfcm|oz-in|N·m|N m|mNm|Nmm|Ncm|Nm|mV|VDC|V|mA|A|rpm|r/min|min-1|kN|kgf|lbf|lbs|lb|N|mm|cm|m|°C|degC|Celsius|kHz|Hz|kPa|Pa|bar)(?!\w)")
         for match in re.finditer(pattern, text, re.IGNORECASE):
+            line_start = text.rfind("\n", 0, match.start()) + 1
+            line_end = text.find("\n", match.end())
+            line = text[line_start:] if line_end < 0 else text[line_start:line_end]
+            if name == "stroke" and list(stroke_pairs(line)):
+                continue
+            row_values = table_row_values(line, label, prop.get("x-unit"))
+            if len(row_values) > 1:
+                if (name != "force" or not re.search(r"\bpush\b", line, re.IGNORECASE)
+                        or not re.search(r"\bpull\b", line, re.IGNORECASE)):
+                    continue
+                maximum = max(normalize(value, unit, prop.get("x-unit"))
+                              for value, unit in row_values)
+                if normalize(parse_number(match.group(1)), match.group(2),
+                             prop.get("x-unit")) != maximum:
+                    continue
+                found.setdefault(name, []).append(Candidate(
+                    value=parse_number(match.group(1)), unit=match.group(2),
+                    source=Evidence(page=number, quote=line.strip()),
+                ))
+                continue
             if name not in ("temperature_min", "temperature_max", "pressure_range_min",
                             "pressure_range_max") and scalar_range_follows(
                     text, match.end(), match.group(2)):
@@ -208,8 +260,31 @@ def text_extract(page: Page, schema: dict) -> dict[str, list[Candidate]]:
                 kept.append(candidate)
             candidates[name] = kept
     if page.native_words:
-        from datasheet_parser.engines.native_tables import native_table_extract
+        from datasheet_parser.engines.native_tables import native_table_extract, word_rows
+        native_rows = word_rows(page.native_words)
         for name, values in native_table_extract(page, schema).items():
+            if name == "frequency":
+                filtered = []
+                for candidate in values:
+                    source = candidate.source
+                    row_index = (source.table_cell[1] if source and source.table_cell
+                                 and len(source.table_cell) > 1 else None)
+                    if row_index is None or not 0 <= row_index < len(native_rows):
+                        filtered.append(candidate)
+                        continue
+                    row_start = max(0, row_index - 2)
+                    row_end = min(len(native_rows), row_index + 2)
+                    context = " ".join(
+                        " ".join(word[4] for word in row)
+                        for row in native_rows[row_start:row_end]
+                    )
+                    quote = source.quote if source else ""
+                    positions = list(re.finditer(re.escape(quote), context, re.IGNORECASE)) if quote else []
+                    if positions and any(bus_clock_frequency(context, match.start(), match.end())
+                                         for match in positions):
+                        continue
+                    filtered.append(candidate)
+                values = filtered
             if name in ("length", "width", "height") and page.reading_text:
                 filtered = []
                 for candidate in values:
@@ -262,7 +337,9 @@ class OCREngine:
         self.engine = None
         self.tesseract = shutil.which("tesseract")
 
-    def extract(self, page: Page, schema: dict, *, corrupted: bool | None = None) -> tuple[dict, Page]:
+    def extract(self, page: Page, schema: dict, *, corrupted: bool | None = None,
+                force_paddle: bool = False) -> tuple[dict, Page]:
+        """Extract OCR candidates while accepting the legacy corruption hint."""
         image_bytes = page.image
         if image_bytes.startswith(b"\x89PNG\r\n\x1a\n") and len(image_bytes) >= 24:
             image_width = int.from_bytes(image_bytes[16:20], "big")
@@ -275,7 +352,7 @@ class OCREngine:
         fast_candidates = {}
         fast_page = None
         fast_text = ""
-        if self.tesseract:
+        if self.tesseract and not force_paddle:
             try:
                 result = subprocess.run(
                     [self.tesseract, "stdin", "stdout", "-l", "eng", "tsv", "--psm", "6"],
@@ -310,13 +387,28 @@ class OCREngine:
                         if candidate.source:
                             candidate.source.bbox = next((box for line, box in spans
                                                           if candidate.source.quote in line), None)
+                if page.features.get("image_coverage", 0) >= .1:
+                    try:
+                        alternate = subprocess.run(
+                            [self.tesseract, "stdin", "stdout", "-l", "eng", "--psm", "11"],
+                            input=image_bytes, capture_output=True, check=True, timeout=60,
+                        )
+                        alternate_text = alternate.stdout.decode("utf-8").strip()
+                        if alternate_text:
+                            alternate_candidates = match_fields(alternate_text, page.number, schema)
+                            fast_candidates = merge_alternate_ocr_candidates(
+                                fast_candidates, alternate_candidates)
+                            fast_text = fast_text + "\n" + alternate_text
+                            fast_page = Page(page.number, fast_text, image_bytes,
+                                             page.width, page.height, page.features)
+                    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+                        pass
             except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
                 fast_candidates, fast_page, fast_text = {}, None, ""
 
-        if corrupted is None:
-            corrupted = bool(page.features.get("corrupted_text"))
         missing_labeled_fields = self._has_unparsed_label(fast_text, fast_candidates, schema)
-        if fast_page is not None and fast_text.strip() and not missing_labeled_fields:
+        if (not force_paddle and fast_page is not None and fast_text.strip()
+                and not missing_labeled_fields):
             return fast_candidates, fast_page
 
         paddle_candidates, paddle_page = self._paddle(page, schema, image_bytes)
@@ -326,6 +418,7 @@ class OCREngine:
         combined = fast_text + ("\n" if fast_text and paddle_page.text else "") + paddle_page.text
         enriched = Page(page.number, combined, image_bytes, page.width, page.height, page.features)
         return fast_candidates, enriched
+
 
     @staticmethod
     def _has_unparsed_label(text: str, candidates: dict, schema: dict) -> bool:
@@ -407,6 +500,21 @@ class OCREngine:
                     candidate.source.bbox = next((box for line, box in spans
                                                   if candidate.source.quote in line), None)
         return candidates, enriched
+
+
+def merge_alternate_ocr_candidates(primary: dict, alternate: dict) -> dict:
+    """Keep sign conflicts for review and use the second pass to fill OCR gaps."""
+    merged = {name: list(values) for name, values in primary.items()}
+    for name, values in alternate.items():
+        if name in ("temperature_min", "temperature_max"):
+            for candidate in values:
+                duplicate = any(existing.value == candidate.value and existing.unit == candidate.unit
+                                for existing in merged.get(name, []))
+                if not duplicate:
+                    merged.setdefault(name, []).append(candidate)
+        elif not merged.get(name):
+            merged[name] = list(values)
+    return merged
 
 
 class DoclingEngine:

@@ -13,7 +13,7 @@ from redis import Redis
 from sqlalchemy.exc import SQLAlchemyError
 
 from datasheet_parser.pipeline import Pipeline
-from datasheet_parser.storage import Session, Job, claim, document_path, fail, finish, now, recover, renew
+from datasheet_parser.storage import DATA, Session, Job, claim, document_path, fail, finish, now, recover, renew
 
 logger = logging.getLogger(__name__)
 redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -29,6 +29,23 @@ celery.conf.update(
     broker_connection_timeout=1,
     task_publish_retry=False,
 )
+
+
+def safe_attempt_summary(attempts: list[dict]) -> list[dict]:
+    """Keep routing diagnostics while excluding extracted values and quotations."""
+    keys = ("page", "route", "seconds", "model", "cache_hit")
+    summary = []
+    for attempt in attempts:
+        item = {key: attempt[key] for key in keys if key in attempt}
+        usage = attempt.get("usage") or {}
+        if usage:
+            item["usage"] = {key: usage[key] for key in (
+                "input_tokens", "output_tokens", "cost_usd", "provider"
+            ) if key in usage}
+        if attempt.get("error"):
+            item["error"] = str(attempt["error"])[:200]
+        summary.append(item)
+    return summary
 
 
 @lru_cache(maxsize=1)
@@ -81,9 +98,13 @@ def process(job_id: str):
             job = session.get(Job, job_id)
             schema = job.schema
             selected_part = schema.get("x-requested-part")
+            mode = schema.get("x-execution-mode", "minimum_cost")
             queue_seconds = max(0, (now() - job.created_at).total_seconds())
         extraction_start = time.perf_counter()
-        result = worker_pipeline().run(document_path(job_id), schema, selected_part=selected_part)
+        result = worker_pipeline().run(
+            document_path(job_id), schema, selected_part=selected_part, mode=mode,
+            cache_dir=DATA / job_id / "vision-cache",
+        )
         extraction_seconds = time.perf_counter() - extraction_start
         result.setdefault("timing", {}).update(queue_seconds=queue_seconds,
                                                 extraction_seconds=extraction_seconds)
@@ -93,7 +114,8 @@ def process(job_id: str):
                                     "queue_seconds": queue_seconds,
                                     "extraction_seconds": extraction_seconds,
                                     "commit_seconds": time.perf_counter() - commit_start,
-                                    "pages": result["pages"], "attempts": result["attempts"]}))
+                                    "pages": result["pages"],
+                                    "attempts": safe_attempt_summary(result["attempts"])}))
     except Exception as error:
         logger.exception("Processing failed for %s", job_id)
         fail(job_id, token, str(error))

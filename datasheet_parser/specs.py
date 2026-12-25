@@ -17,6 +17,7 @@ class Evidence(BaseModel):
     table_cell: tuple[int, ...] | None = None
     context: str | None = None
     part: str | None = None
+    part_verified: bool = Field(default=False, exclude=True)
 
 
 class Candidate(BaseModel):
@@ -56,8 +57,9 @@ class Page:
 
 
 UNITS = {
-    "V": ("V", 1), "VDC": ("V", 1), "volt": ("V", 1), "mV": ("V", .001),
-    "A": ("A", 1), "mA": ("A", .001),
+    "V": ("V", 1), "VDC": ("V", 1), "Vdc": ("V", 1),
+    "volt": ("V", 1), "mV": ("V", .001),
+    "A": ("A", 1), "mA": ("A", .001), "mAdc": ("A", .001),
     "µA": ("A", 0.000001), "μA": ("A", 0.000001), "uA": ("A", 0.000001),
     "N m": ("N m", 1), "Nm": ("N m", 1), "N·m": ("N m", 1), "Ncm": ("N m", .01),
     "mNm": ("N m", .001), "Nmm": ("N m", .001),
@@ -71,20 +73,22 @@ UNITS = {
     "W": ("W", 1), "%": ("%", 1),
     "mm": ("mm", 1), "cm": ("mm", 10), "m": ("mm", 1000),
     "in": ("mm", 25.4), "inch": ("mm", 25.4), "inches": ("mm", 25.4),
-    "°C": ("°C", 1), "ºC": ("°C", 1), "℃": ("°C", 1), "degC": ("°C", 1), "C": ("°C", 1),
+    "°C": ("°C", 1), "ºC": ("°C", 1), "℃": ("°C", 1), "\uf0b0C": ("°C", 1),
+    "degC": ("°C", 1), "C": ("°C", 1),
     "degrees C": ("°C", 1), "Celsius": ("°C", 1),
     "Hz": ("Hz", 1), "kHz": ("Hz", 1000),
-    "Pa": ("Pa", 1), "kPa": ("Pa", 1000), "bar": ("Pa", 100000),
+    "Pa": ("Pa", 1), "hPa": ("Pa", 100), "kPa": ("Pa", 1000),
+    "MPa": ("Pa", 1000000), "bar": ("Pa", 100000),
     "°F": ("°F", 1), "° F": ("°F", 1), "F": ("°F", 1),
     "degrees F": ("°F", 1),
 }
 
-NUMBER = r"[−–+-]?(?:\d{1,3}(?:[,’'ʼ\u2009\u202f]\d{3})+|\d+)(?:\.\d+)?"
+NUMBER = r"[−–—+-]?(?:\d{1,3}(?:[,’'ʼ\u2009\u202f]\d{3})+|\d+)(?:\.\d+)?"
 
 
 def parse_number(value: str) -> float:
     value = re.sub(r"[,’'ʼ\u2009\u202f]", "", value)
-    return float(value.replace("−", "-").replace("–", "-"))
+    return float(value.replace("−", "-").replace("–", "-").replace("—", "-"))
 
 
 def field(label: str, unit: str, required: bool = False) -> dict:
@@ -105,7 +109,9 @@ TEMPLATES = {
     "motor": {**COMMON, "rated_torque": field("Rated torque", "N m"),
               "rated_speed": field("Rated speed", "rpm")},
     "actuator": {**COMMON, "force": field("Rated force", "N"),
-                 "stroke": field("Stroke", "mm")},
+                 "stroke": field("Stroke", "mm"),
+                 "stroke_min": field("Minimum stroke", "mm"),
+                 "stroke_max": field("Maximum stroke", "mm")},
     "sensor": {**COMMON, "frequency": field("Frequency", "Hz"),
                "pressure_range_min": field("Pressure range minimum", "Pa"),
                "pressure_range_max": field("Pressure range maximum", "Pa")},
@@ -121,10 +127,13 @@ LABEL_ALIASES = {
     "Rated torque": ("Nominal torque", "Rated load torque", "Rated-load torque"),
     "Rated speed": ("Nominal speed", "Rated load speed", "Rated-load speed"),
     "Rated force": ("Rated force capacity", "Rated load force", "Rated-load force",
-                    "Push/pull force", "Push/pull max", "Maximum load", "Max load", "Load capacity"),
+                    "Push/pull force", "Push/pull max", "Maximum force", "Max force",
+                    "Maximum load", "Max load", "Max. load", "Load capacity"),
     "Stroke": ("Stroke length",),
-    "Operating temperature minimum": ("Operating temp", "Operation temp"),
-    "Operating temperature maximum": ("Operating temp", "Operation temp"),
+    "Operating temperature minimum": ("Operating temp", "Operation temp",
+                                       "Operational temperature", "Operational temp"),
+    "Operating temperature maximum": ("Operating temp", "Operation temp",
+                                       "Operational temperature", "Operational temp"),
 }
 
 # Datasheet tables often use compact headers without the word "rated". Keep
@@ -138,7 +147,8 @@ TABLE_LABEL_ALIASES = {
     "Rated torque": ("Nominal continuous torque", "Rated continuous torque",
                      "Continuous rated torque", "Torque"),
     "Rated speed": ("Speed",),
-    "Rated force": ("Maximum load", "Max load", "Load capacity", "Push/pull force", "Push/pull max"),
+    "Rated force": ("Maximum load", "Max load", "Max. load", "Dynamic load", "Load capacity",
+                    "Push/pull force", "Push/pull max"),
     "Length": ("Package length", "Overall length", "Motor length", "Body length", "Retracted length"),
     "Width": ("Package width", "Overall width", "Body width"),
     "Height": ("Package height", "Overall height", "Body height"),
@@ -212,6 +222,28 @@ def table_row_values(line: str, label: str, target: str | None):
     if not label_match:
         return []
     tail = label_match.group("tail")
+    # Variant tables often repeat the unit in each cell, for example
+    # ``Stroke Option 10 mm 30mm 50mm 100mm``. Preserve every value so the
+    # validator can report the row as ambiguous instead of choosing its first cell.
+    unit_cells = list(re.finditer(r"(?<!\w)(" + NUMBER + r")\s*(" + unit_pattern
+                                  + r")(?!\w)", tail, re.IGNORECASE))
+    if len(unit_cells) >= 2:
+        if any(re.search(r"\s*(?:to|~|…|\.{2,}|[–—-])\s*$", tail[current.end():following.start()],
+                         re.IGNORECASE)
+               for current, following in zip(unit_cells, unit_cells[1:])):
+            return []
+        paired_numbers = [(match.start(1), match.end(1)) for match in unit_cells]
+        all_numbers = [(match.start(), match.end()) for match in re.finditer(NUMBER, tail)]
+        if not all(any(start <= left and right <= end for start, end in paired_numbers)
+                   for left, right in all_numbers):
+            return []
+        result = []
+        for match in unit_cells:
+            unit = next((item for item in units if item.lower() == match.group(2).lower()), None)
+            if unit is None:
+                return []
+            result.append((parse_number(match.group(1)), unit))
+        return result
     unit_match = re.search(r"(" + unit_pattern + r")\s*(?:[.)]|[–—-])?\s*$", tail, re.IGNORECASE)
     if not unit_match:
         return []
@@ -291,8 +323,8 @@ TEMPERATURE_RANGE = (
     r"temperature(?:\s+range)?(?:\s+of)?\s*:?\s*(?:motor\s*)?|"
     r"operating\s+range\s*:?\s*|"
     r"service\s+temperature(?:\s+range)?\s*:?\s*|operates\s+from\s*)"
-    r"([−–+-]?\d+(?:\.\d+)?)\s*(?:°C|ºC|℃|Celsius)?\s*(?:to|~|…|\s+|[–—-])\s*"
-    r"([−–+-]?\d+(?:\.\d+)?)\s*(?:°C|ºC|℃|Celsius)"
+    r"([−–+-]?\d+(?:\.\d+)?)\s*(?:°C|ºC|℃|\uf0b0C|Celsius)?\s*(?:to|~|…|\s+|[–—-])\s*"
+    r"([−–+-]?\d+(?:\.\d+)?)\s*(?:°C|ºC|℃|\uf0b0C|Celsius)"
 )
 
 _TEMP_LABEL = (
@@ -300,7 +332,7 @@ _TEMP_LABEL = (
     r"\s+(?:temperature|temp\.?)(?:\s+range(?:s|\d+|\(\d+\))?)?|operating\s+range|"
     r"specified\s+range|temperature\s+range)\b"
 )
-_TEMP_NUMBER = r"[−–+-]?\d+(?:\.\d+)?"
+_TEMP_NUMBER = r"[−–—+-]?\d+(?:\.\d+)?"
 _LABELED_TEMP_RANGE = re.compile(
     r"\b(?:operating|operational|operation|working|ambient(?:\s+operating)?|oper\.)\s+"
     r"(?:temperature|temp\.?)(?:\s+range)?\s*(?::|=)?\s*(?:of\s+)?"
@@ -326,9 +358,9 @@ _TEMP_PAIR = re.compile(
 )
 _TABLE_OPERATING_TEMP = re.compile(
     r"\b(?:operating|operational)\s+temperature(?:\s+range)?\d*\s+"
-    r"(?:T\s*op\s+|from\s+)?(?P<low>" + _TEMP_NUMBER + r")\s*"
+    r"(?:T\s*op\s+|T[A-Z]?\s+|from\s+)?(?P<low>" + _TEMP_NUMBER + r")\s*"
     r"(?:°\s*C\s*)?(?:to|~|[–—-]|(?=[+−–-]\d))\s*"
-    r"(?P<high>" + _TEMP_NUMBER + r")\s*°\s*C", re.IGNORECASE,
+    r"(?P<high>" + _TEMP_NUMBER + r")\s*(?:°\s*C|º\s*C|℃|\uf0b0C)", re.IGNORECASE,
 )
 _OPERATION_RANGE_TEMP = re.compile(
     r"\b(?:specified\s+for\s+)?operation\s+over\s+(?:a\s+)?temperature\s+range\s+of\s+"
@@ -433,12 +465,56 @@ _QUALIFIED_TEMP = re.compile(
     r"(?P<alternate>" + _TEMP_NUMBER + r")\s*[°º]\s*C\s*\(intermittent\)",
     re.IGNORECASE,
 )
+_HUMIDITY_TEMPERATURE_RANGE = re.compile(
+    r"\boperating\s+range\s*:\s*" + NUMBER + r"\s*(?:to|~|…|[–—-])\s*"
+    + NUMBER + r"\s*%\s*RH\s*,\s*(?P<low>" + NUMBER + r")\s*"
+    r"(?:to|~|…|[–—-])\s*(?P<high>" + NUMBER + r")\s*[°º]C\b",
+    re.IGNORECASE,
+)
+_BRACKETED_DUAL_UNIT_TEMPERATURE = re.compile(
+    r"\b(?:operating|operational)\s+temperature\s+range\d*\s*"
+    r"(?P<low>" + _TEMP_NUMBER + r")\s*\[[^\]]+\]\s*(?:to|~|[–—-])\s*"
+    r"(?P<high>" + _TEMP_NUMBER + r")\s*\[[^\]]+\]\s*[°º]\s*C\s*"
+    r"\[\s*[°º]\s*F\s*\]", re.IGNORECASE,
+)
 
 
 def temperature_pairs(text: str):
     """Find explicit operating ranges in Celsius or Fahrenheit."""
     text = re.sub(r"[^\S\n]+", " ", text)
     flat = " ".join(text.split())
+    conditional_load_ranges = (
+        re.search(r"\bload\s*(?:<|≤|less than|below)\s*\d", flat, re.IGNORECASE)
+        and re.search(r"\bload\s*(?:>|≥|>=|greater than|at least|at or above)\s*\d",
+                      flat, re.IGNORECASE)
+    )
+    if conditional_load_ranges and re.search(
+            r"\b(?:operating|operational)\s+temperature\s+range\b", flat, re.IGNORECASE):
+        # A family with load-dependent temperature limits has no one range
+        # until the user selects a load/configuration.
+        return
+    bracketed_ranges = list(_BRACKETED_DUAL_UNIT_TEMPERATURE.finditer(flat))
+    if bracketed_ranges:
+        for match in bracketed_ranges:
+            low, high = parse_number(match.group("low")), parse_number(match.group("high"))
+            if low <= high:
+                yield match, low, high
+        return
+    sensor_ranges = list(_SENSOR_OPERATING_RANGE.finditer(flat))
+    if sensor_ranges:
+        for match in sensor_ranges:
+            low = parse_number(match.group("temp_low"))
+            high = parse_number(match.group("temp_high"))
+            if low <= high:
+                yield match, low, high
+    humidity_ranges = list(_HUMIDITY_TEMPERATURE_RANGE.finditer(flat))
+    if humidity_ranges:
+        for match in humidity_ranges:
+            low, high = parse_number(match.group("low")), parse_number(match.group("high"))
+            if low <= high:
+                yield match, low, high
+
+
     # A table's specified operating range is more precise than a neighboring
     # absolute-maximum range (for example, TMP303 lists both -40..125 °C and
     # -55..130 °C). Prefer the explicitly specified limit when both appear.
@@ -451,6 +527,8 @@ def temperature_pairs(text: str):
             if low <= high:
                 yield match, low, high
         return
+
+
     for match in _QUALIFIED_TEMP.finditer(flat):
         low = parse_number(match.group("low"))
         for endpoint in ("high", "alternate"):
@@ -532,27 +610,68 @@ def temperature_pairs(text: str):
             high = normalize(parse_number(match.group("high")), unit, "°C")
             if low <= high:
                 yield match, low, high
+
+
+_STROKE_RANGE = re.compile(
+    r"\bstroke(?:\s+length)?(?:\s+range)?\s*[:=]?\s*"
+    r"(?P<low>" + NUMBER + r")\s*(?P<low_unit>mm|cm|m|inches?|[\"″])?\s*"
+    r"(?:to|~|…|\.{2,}|[–—-])\s*"
+    r"(?P<high>" + NUMBER + r")\s*(?P<high_unit>mm|cm|m|inches?|[\"″])?"
+    r"(?=$|[\s),;])", re.IGNORECASE,
+)
+
+
+def stroke_pairs(text: str):
+    """Return explicitly printed actuator stroke ranges with their source quote."""
+    canonical = {"\"": "in", "″": "in", "inch": "in", "inches": "in"}
+    for match in _STROKE_RANGE.finditer(text or ""):
+        low_unit = (match.group("low_unit") or "").casefold()
+        high_unit = (match.group("high_unit") or "").casefold()
+        low_unit = canonical.get(low_unit, low_unit)
+        high_unit = canonical.get(high_unit, high_unit)
+        unit = low_unit or high_unit
+        if not unit or (low_unit and high_unit and low_unit != high_unit):
+            continue
+        low, high = parse_number(match.group("low")), parse_number(match.group("high"))
+        if low <= high:
+            yield match, low, high, unit
+
+
 RATED_VOLTAGE = r"(?:intended\s+for\s+operation\s+at|rated\s+at)\s*(\d+(?:\.\d+)?)\s*(VDC|V)(?!\w)"
 INPUT_VOLTAGE = re.compile(
     r"(?:\binput\s+(?P<after>\d+(?:\.\d+)?)\s*volt\s*DC\b|"
     r"\b(?P<before>\d+(?:\.\d+)?)\s*VDC\s+input\b)", re.IGNORECASE,
 )
 _PRESSURE_PAIR = re.compile(
-    r"(?:pressure(?:\s+measuring|\s+measurement)?\s+range(?:\s+of)?|"
+    r"(?:operating\s+pressure\s+range(?:\s+of)?|"
+    r"pressure(?:\s+measuring|\s+measurement)?\s+range(?:\s+of)?|"
+    r"pressure\s+sensor\s*[:=]|"
     r"pressure measurements from|operating range:)\s*[:=]?\s*"
     r"(?P<low>" + NUMBER + r")\s*(?:to|~|[–—-])\s*"
-    r"(?P<high>" + NUMBER + r")\s*(?P<unit>kPa|Pa|bar)\b", re.IGNORECASE,
+    r"(?P<high>" + NUMBER + r")\s*(?P<unit>MPa|kPa|hPa|Pa|bar)\b", re.IGNORECASE,
+)
+_SENSOR_OPERATING_RANGE = re.compile(
+    r"\boperating\s+range\s*(?P<temp_low>" + NUMBER + r")\s*[‐‑‒–—-]\s*"
+    r"(?P<temp_high>" + NUMBER + r")\s*[°º]C\s*,\s*"
+    r"(?P<pressure_low>" + NUMBER + r")\s*[‐‑‒–—-]\s*"
+    r"(?P<pressure_high>" + NUMBER + r")\s*hPa\b", re.IGNORECASE,
 )
 
 
 def pressure_pairs(text: str, allow_operating: bool = False):
+    for match in _SENSOR_OPERATING_RANGE.finditer(text):
+        low = parse_number(match.group("pressure_low"))
+        high = parse_number(match.group("pressure_high"))
+        if low <= high:
+            yield match, low, high, "hPa"
     for match in _PRESSURE_PAIR.finditer(text):
         if (not allow_operating and match.group(0).lower().startswith("operating range:")
                 and not re.search(r"pressure sensor|pressure transducer|barometer", text, re.IGNORECASE)):
             continue
         low, high = parse_number(match.group("low")), parse_number(match.group("high"))
         if low <= high:
-            unit = {"kpa": "kPa", "pa": "Pa", "bar": "bar"}[match.group("unit").lower()]
+            unit = {"mpa": "MPa", "kpa": "kPa", "hpa": "hPa",
+                    "pa": "Pa", "bar": "bar"}[match.group("unit").lower()]
             yield match, low, high, unit
 
 
@@ -649,7 +768,7 @@ def supported(candidate: Candidate, page: Page, label: str) -> bool:
             return False
     if not source or not quote_in_text(source.quote, page.text):
         return False
-    if source.part and not quote_in_text(source.part, page.text):
+    if source.part and not source.part_verified and not quote_in_text(source.part, page.text):
         return False
     quote_lower = source.quote.lower()
     explicit_labels = {"Rated voltage": "rated_voltage", "Rated current": "rated_current",
@@ -675,6 +794,12 @@ def supported(candidate: Candidate, page: Page, label: str) -> bool:
             endpoint = low if label.lower().endswith("minimum") else high
             if candidate.unit == "°C" and candidate.value == endpoint:
                 return True
+    if label.lower() in ("minimum stroke", "maximum stroke"):
+        for _, low, high, unit in stroke_pairs(source.quote):
+            endpoint = low if label.lower() == "minimum stroke" else high
+            if candidate.unit == unit and candidate.value == endpoint:
+                return True
+        return False
     matched_label = next((item for item in labels_for(label)
                           if re.search(r"(?<!\w)" + label_pattern(item) + r"(?!\w)", source.quote, re.IGNORECASE)), None)
     voltage_match = re.search(RATED_VOLTAGE, source.quote, re.IGNORECASE) if label == "Rated voltage" else None
@@ -783,7 +908,9 @@ def validate_candidates(schema: dict, candidates: dict[str, list[Candidate]],
             elif not issues:
                 issues.append("No supported evidence found.")
             results[name] = FieldResult(unit=prop.get("x-unit"), issues=issues, candidates=options)
-    for low, high in (("temperature_min", "temperature_max"), ("pressure_range_min", "pressure_range_max")):
+    for low, high in (("temperature_min", "temperature_max"),
+                      ("pressure_range_min", "pressure_range_max"),
+                      ("stroke_min", "stroke_max")):
         if low in results and high in results:
             a, b = results[low].value, results[high].value
             if isinstance(a, (int, float)) and isinstance(b, (int, float)) and a > b:

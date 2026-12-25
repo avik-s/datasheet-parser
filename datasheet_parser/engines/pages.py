@@ -22,14 +22,19 @@ def render_page(path: Path, index: int, has_scan: bool) -> bytes:
         return page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False).tobytes("png")
 
 
-def read_pages(path: Path, *, lazy_images: bool = False) -> list[Page]:
+def read_pages(path: Path, *, lazy_images: bool = False,
+               max_pages: int = 30) -> list[Page]:
+    if max_pages < 1:
+        raise ValueError("Page limit must be positive.")
     with pymupdf.open(path) as document:
         if not (document.is_pdf or document.metadata.get("format") == "Image"):
             raise ValueError("Expected a PDF or image.")
-        if not 1 <= len(document) <= 30:
-            raise ValueError("Documents must contain 1 to 30 pages.")
+        if len(document) < 1:
+            raise ValueError("Documents must contain at least one page.")
         pages = []
-        for number, page in enumerate(document, 1):
+        for index in range(min(len(document), max_pages)):
+            number = index + 1
+            page = document[index]
             textpage = page.get_textpage(flags=pymupdf.TEXTFLAGS_TEXT) if lazy_images else None
             sorted_text = page.get_text("text", sort=True, textpage=textpage)
             reading_text = page.get_text("text", sort=False, textpage=textpage)

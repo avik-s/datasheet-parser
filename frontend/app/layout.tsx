@@ -3,7 +3,7 @@ import "./style.css";
 
 export const metadata: Metadata = {
   title: "Datasheet Parser",
-  description: "Engineering datasheet extraction and review",
+  description: "Review engineering datasheet specifications with page citations",
 };
 
 export default function Layout({ children }: Readonly<{ children: React.ReactNode }>) {

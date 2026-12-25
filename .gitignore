@@ -8,8 +8,12 @@ __pycache__/
 .env.*
 frontend/node_modules/
 frontend/.next/
+frontend/test-results/
+frontend/playwright-report/
 frontend/*.tsbuildinfo
-benchmarks/
+benchmarks/results/
+benchmarks/datasets/
+benchmarks/run/
 .DS_Store
 output/
 dist/

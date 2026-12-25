@@ -99,6 +99,44 @@ def test_imperial_force_and_length_units_normalize():
     assert fields["force"] == pytest.approx(45 * 9.80665)
 
 
+@pytest.mark.parametrize(("source", "low", "high"), [
+    ('Stroke 1.0" to 40.0"', 25.4, 1016),
+    ("Stroke 20~1000mm", 20, 1000),
+])
+def test_actuator_stroke_ranges_preserve_both_endpoints(source, low, high):
+    fields = values(source, "actuator")
+    assert fields["stroke"] is None
+    assert fields["stroke_min"] == pytest.approx(low)
+    assert fields["stroke_max"] == pytest.approx(high)
+
+
+def test_additional_real_datasheet_range_shapes():
+    fields = values("Operational temperature −40...+85 °C", "sensor")
+    assert (fields["temperature_min"], fields["temperature_max"]) == (-40, 85)
+
+    fields = values("Operating range: 0 … 100 %RH, −40…125 °C", "sensor")
+    assert (fields["temperature_min"], fields["temperature_max"]) == (-40, 125)
+
+    fields = values("Operating temperature range4 -20 [-4] – 85 [185] ºC [ºF]", "sensor")
+    assert (fields["temperature_min"], fields["temperature_max"]) == (-20, 85)
+
+    fields = values("High-performance MEMS pressure sensor: 260-1260 hPa", "sensor")
+    assert (fields["pressure_range_min"], fields["pressure_range_max"]) == (26000, 126000)
+
+    fields = values("Max. load 1,000N (push/pull)\nStroke 20~1000mm", "actuator")
+    assert fields["force"] == 1000
+    assert (fields["stroke_min"], fields["stroke_max"]) == (20, 1000)
+    fields = values("Max. load\n4,500N (push) ; 2,500N (pull)", "actuator")
+    assert fields["force"] == 4500
+
+    fields = values(
+        "Operational temperature range +5°C~+45°C (Load < 500N); "
+        "-25°C~+65°C (Load ≥ 500N). Operational temperature range "
+        "+5°C~+45°C at full performance.", "sensor")
+    assert fields["temperature_min"] is None
+    assert fields["temperature_max"] is None
+
+
 def test_microamp_units_normalize_to_amperes():
     from datasheet_parser.specs import normalize
 

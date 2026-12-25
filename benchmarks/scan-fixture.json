@@ -1,0 +1,20 @@
+{
+  "id": "mpx5700-image-only-scan-page-2",
+  "counts_toward_30_document_benchmark": false,
+  "source_url": "https://d26lpennugtm8s.cloudfront.net/stores/198/075/rte/Sensor_MPX5700.pdf",
+  "source_owner": "Motorola / Freescale legacy MPX5700 datasheet (public mirror)",
+  "source_revision": "Motorola Sensor Device Data; page 2",
+  "source_sha256": "3572ca80df254f28eafd198a52a46e34561db8098e6ad5ae050e81a86557486b",
+  "source_page": 2,
+  "fixture_path": "datasets/scan/mpx5700-page-2-image-only.pdf",
+  "fixture_sha256": "5a2be3a7f6d4dd0e0d8682df2b72276c0982a6c677ac0426dfe9baf9f6125de9",
+  "page_count": 1,
+  "embedded_text": false,
+  "selected_part": "MPX5700",
+  "ground_truth": {
+    "pressure_range_min": {"value": 0, "unit": "kPa", "page": 1, "quote": "0 to 700 kPa", "part": "MPX5700"},
+    "pressure_range_max": {"value": 700, "unit": "kPa", "page": 1, "quote": "0 to 700 kPa", "part": "MPX5700"},
+    "temperature_min": {"value": -40, "unit": "°C", "page": 1, "quote": "-40 to +125", "part": "MPX5700"},
+    "temperature_max": {"value": 125, "unit": "°C", "page": 1, "quote": "-40 to +125", "part": "MPX5700"}
+  }
+}

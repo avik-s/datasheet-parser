@@ -1,6 +1,8 @@
 """Local routing behavior for PDFs with mixed text and scans."""
 from pathlib import Path
 
+import pymupdf
+
 from datasheet_parser.pipeline import Pipeline
 from datasheet_parser.specs import Page, template
 
@@ -12,7 +14,16 @@ def make_page(number, text, density, coverage):
     })
 
 
-def test_ocr_failure_is_visible_with_sparse_native_footer(monkeypatch):
+def make_document(tmp_path, pages=1):
+    path = tmp_path / "unused.pdf"
+    with pymupdf.open() as document:
+        for _ in range(pages):
+            document.new_page()
+        document.save(path)
+    return path
+
+
+def test_ocr_failure_is_visible_with_sparse_native_footer(monkeypatch, tmp_path):
     page = make_page(1, "Page 1", .2, .8)
     monkeypatch.setattr("datasheet_parser.pipeline.read_pages", lambda path, **kwargs: [page])
     pipeline = Pipeline()
@@ -20,13 +31,13 @@ def test_ocr_failure_is_visible_with_sparse_native_footer(monkeypatch):
         raise RuntimeError("OCR unavailable")
     monkeypatch.setattr(pipeline.ocr, "extract", fail)
     monkeypatch.setattr(pipeline.layout, "extract", lambda *args: ({}, page))
-    result = pipeline.run(Path("unused.pdf"), template("motor"))
+    result = pipeline.run(make_document(tmp_path), template("motor"))
     assert any(warning["route"] == "ocr" and "OCR unavailable" in warning["error"]
                for warning in result["warnings"])
     assert result["fields"]["rated_voltage"]["value"] is None
 
 
-def test_required_field_on_later_page_is_merged(monkeypatch):
+def test_required_field_on_later_page_is_merged(monkeypatch, tmp_path):
     pages = [make_page(1, "Page 1", 2, 0),
              make_page(2, "Rated voltage: 24 V", 2, 0)]
     monkeypatch.setattr("datasheet_parser.pipeline.read_pages", lambda path, **kwargs: pages)
@@ -35,12 +46,12 @@ def test_required_field_on_later_page_is_merged(monkeypatch):
     monkeypatch.setattr(pipeline.ocr, "extract", lambda page, schema: ({}, page))
     schema = template("motor")
     schema["required"] = ["rated_voltage"]
-    result = pipeline.run(Path("unused.pdf"), schema)
+    result = pipeline.run(make_document(tmp_path, 2), schema)
     assert result["fields"]["rated_voltage"]["value"] == 24
     assert result["fields"]["rated_voltage"]["raw"]["source"]["page"] == 2
 
 
-def test_corrupted_pdf_text_uses_ocr(monkeypatch):
+def test_corrupted_pdf_text_uses_ocr(monkeypatch, tmp_path):
     text = "DŝŶŝĂƚƵƌĞ ƉŽƐŝƚŝŽŶ ĐŽŶƚƌŽů ĂŶĚ ĨĞĞĚďĂĐŬ " * 5
     page = make_page(1, text, 13, .2)
     monkeypatch.setattr("datasheet_parser.pipeline.read_pages", lambda path, **kwargs: [page])
@@ -49,7 +60,7 @@ def test_corrupted_pdf_text_uses_ocr(monkeypatch):
     from datasheet_parser.engines.extractors import match_fields
     monkeypatch.setattr(pipeline.ocr, "extract", lambda page, schema:
                         (match_fields(clean.text, 1, schema), clean))
-    result = pipeline.run(Path("unused.pdf"), template("motor"))
+    result = pipeline.run(make_document(tmp_path), template("motor"))
     assert result["attempts"][0]["route"] == "ocr"
     assert result["fields"]["rated_voltage"]["value"] == 24
 

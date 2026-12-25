@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field as PydanticField
 from sqlalchemy import select
 
 from datasheet_parser.engines.pages import preview
+from datasheet_parser.pipeline import EXECUTION_MODES
 from datasheet_parser.specs import TEMPLATES, template, validate_schema
 from datasheet_parser.storage import DATA, Job, Revision, Session, document_path, initialize, now
 
@@ -75,12 +76,16 @@ def templates():
 
 @app.post("/v1/documents", status_code=202)
 def upload(background_tasks: BackgroundTasks, file: UploadFile = File(...), template_name: str = Form("motor"),
-           custom_schema: str | None = Form(None), selected_part: str | None = Form(None)):
+           custom_schema: str | None = Form(None), selected_part: str | None = Form(None),
+           execution_mode: str = Form("minimum_cost")):
     import json
     try:
         schema = validate_schema(json.loads(custom_schema) if custom_schema else template(template_name))
     except (ValueError, KeyError, TypeError, SchemaError) as error:
         raise HTTPException(422, "Invalid extraction schema.") from error
+    if execution_mode not in EXECUTION_MODES:
+        raise HTTPException(422, "Choose a supported extraction mode.")
+    schema["x-execution-mode"] = execution_mode
     selected_part = (selected_part or "").strip()
     if len(selected_part) > 100 or any(ord(char) < 32 for char in selected_part):
         raise HTTPException(422, "Part number must be at most 100 printable characters.")
@@ -113,8 +118,8 @@ def upload(background_tasks: BackgroundTasks, file: UploadFile = File(...), temp
         with pymupdf.open(path) as document:
             if not document.is_pdf and document.metadata.get("format") != "Image":
                 raise HTTPException(415, "File contents do not match its extension.")
-            if not 1 <= len(document) <= 30 or document.needs_pass:
-                raise HTTPException(422, "Upload an unlocked document with 1 to 30 pages.")
+            if not 1 <= len(document) <= 100 or document.needs_pass:
+                raise HTTPException(422, "Upload an unlocked document with 1 to 100 pages.")
         with Session.begin() as session:
             job = Job(id=job_id, filename=Path(file.filename).name[:255], schema=schema)
             session.add(job)

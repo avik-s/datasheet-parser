@@ -33,7 +33,7 @@ services:
       - documents:/data
       - ./datasheet_parser:/app/datasheet_parser:ro
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${SCHEMATICAI_API_HOST_PORT:-8000}:8000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=4)"]
       interval: 10s
@@ -53,6 +53,20 @@ services:
     command: ["celery", "-A", "datasheet_parser.tasks:celery", "worker", "--loglevel=INFO", "--concurrency=1", "--max-tasks-per-child=25", "--max-memory-per-child=1500000"]
     environment:
       <<: *backend
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      SCHEMATICAI_VISION_MODEL: ${SCHEMATICAI_VISION_MODEL:-google/gemma-4-26b-a4b-it:free}
+      SCHEMATICAI_OPENROUTER_URL: ${SCHEMATICAI_OPENROUTER_URL:-https://openrouter.ai/api/v1/chat/completions}
+      SCHEMATICAI_VISION_PROVIDER: ${SCHEMATICAI_VISION_PROVIDER:-}
+      SCHEMATICAI_VISION_MAX_PAGES: ${SCHEMATICAI_VISION_MAX_PAGES:-5}
+      SCHEMATICAI_VISION_TIMEOUT_SECONDS: ${SCHEMATICAI_VISION_TIMEOUT_SECONDS:-25}
+      SCHEMATICAI_VISION_ALLOW_PAID: ${SCHEMATICAI_VISION_ALLOW_PAID:-false}
+      SCHEMATICAI_VISION_MAX_COST_PER_DOCUMENT_USD: ${SCHEMATICAI_VISION_MAX_COST_PER_DOCUMENT_USD:-0.05}
+      SCHEMATICAI_VISION_MAX_PROMPT_PRICE_PER_MILLION: ${SCHEMATICAI_VISION_MAX_PROMPT_PRICE_PER_MILLION:-0.25}
+      SCHEMATICAI_VISION_MAX_COMPLETION_PRICE_PER_MILLION: ${SCHEMATICAI_VISION_MAX_COMPLETION_PRICE_PER_MILLION:-1.50}
+      SCHEMATICAI_VISION_MAX_INPUT_TOKENS_PER_PAGE: ${SCHEMATICAI_VISION_MAX_INPUT_TOKENS_PER_PAGE:-12000}
+      SCHEMATICAI_RUN_BUDGET_PATH: /run-budget/${SCHEMATICAI_RUN_BUDGET_FILENAME:-openrouter-run.sqlite}
+      SCHEMATICAI_RUN_BUDGET_ID: ${SCHEMATICAI_RUN_BUDGET_ID:-schematicai-real-data}
+      SCHEMATICAI_RUN_BUDGET_USD: ${SCHEMATICAI_RUN_BUDGET_USD:-1.75}
       OMP_NUM_THREADS: "5"
       OMP_THREAD_LIMIT: "5"
       OPENBLAS_NUM_THREADS: "5"
@@ -60,6 +74,7 @@ services:
     volumes:
       - documents:/data
       - ./datasheet_parser:/app/datasheet_parser:ro
+      - ./benchmarks/run:/run-budget
       - model_cache:/root/.cache
       - paddle_cache:/root/.paddlex
     depends_on:
@@ -89,7 +104,7 @@ services:
   web:
     build: ./frontend
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${SCHEMATICAI_WEB_HOST_PORT:-3000}:3000"
     depends_on:
       api:
         condition: service_healthy

@@ -112,6 +112,50 @@ def test_stall_current_is_not_selected_as_rated_current(tmp_path):
     assert [c.value for c in candidates.get("rated_current", [])] == [0.45]
 
 
+def test_dynamic_load_column_selects_largest_published_force(tmp_path):
+    path = tmp_path / "dynamic-load.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=600)
+        for x, y, text in (
+            (50, 30, "Rated Load Configurations"),
+            (50, 50, "Load"), (85, 50, "(lbs)"),
+            (50, 70, "Dynamic"), (130, 70, "Static"),
+            (50, 90, "1000"), (130, 90, "2000"),
+            (50, 110, "2000"), (130, 110, "4000"),
+        ):
+            page.insert_text((x, y), text, fontsize=10)
+        doc.save(path)
+    page = read_pages(path, lazy_images=True)[0]
+    candidates = text_extract(page, template("actuator"))
+    selected = bind_candidates(candidates, ["PA-03"], "PA-03", [page])
+    result = validate_candidates(template("actuator"), selected, [page])
+
+    assert result["force"].value == pytest.approx(2000 * 4.4482216152605)
+    assert result["force"].raw.source.quote == "2000"
+    assert result["force"].raw.source.context == "Dynamic Load (lbs)"
+    assert result["force"].raw.source.part == "PA-03"
+
+
+def test_part_bound_pressure_range_accepts_different_metric_prefixes(tmp_path):
+    path = tmp_path / "pressure-range-by-part.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=500)
+        for x, y, text in ((60, 50, "001GA"), (150, 50, "0"),
+                           (165, 50, "kPa"), (200, 50, "to"),
+                           (225, 50, "1"), (240, 50, "MPa")):
+            page.insert_text((x, y), text, fontsize=10)
+        doc.save(path)
+    page = read_pages(path, lazy_images=True)[0]
+    candidates = text_extract(page, template("sensor"))
+    selected = bind_candidates(candidates, ["HSC Series"], "001GA", [page])
+    result = validate_candidates(template("sensor"), selected, [page])
+
+    assert result["pressure_range_min"].value == 0
+    assert result["pressure_range_min"].raw.source.part == "001GA"
+    assert result["pressure_range_max"].value == 1_000_000
+    assert result["pressure_range_max"].raw.unit == "MPa"
+
+
 def test_grouped_no_load_speed_is_not_selected_as_rated_speed(tmp_path):
     path = tmp_path / "speed-groups.pdf"
     with pymupdf.open() as doc:
@@ -142,6 +186,35 @@ def test_selected_series_identity_binds_unlabelled_temperature_range():
     bound = bind_candidates({"temperature_min": [candidate]}, parts, "HSC Series", [page])
     assert parts == ["HSC Series"]
     assert bound["temperature_min"][0].source.part == "HSC Series"
+
+
+def test_selected_document_part_binds_range_on_a_page_without_repeated_identity():
+    identity_page = Page(1, "PA-03 linear actuator", b"", 600, 800, {})
+    source_page = Page(4, 'Stroke 1.0" to 40.0"', b"", 600, 800, {})
+    candidate = Candidate(value=1.0, unit="in", source=Evidence(
+        page=4, quote='Stroke 1.0" to 40.0"'))
+    parts = document_identity_parts([identity_page.text, source_page.text])
+    bound = bind_candidates({"stroke_min": [candidate]}, parts, "PA-03", [source_page])
+
+    assert parts == ["PA-03"]
+    assert bound["stroke_min"][0].source.part == "PA-03"
+    validated = validate_candidates(template("actuator"), bound, [source_page])
+    assert validated["stroke_min"].value == pytest.approx(25.4)
+
+
+def test_selected_sku_can_bind_family_level_specification_on_another_page():
+    identity_page = Page(1, "HSC Series pressure sensors", b"", 600, 800, {})
+    source_page = Page(6, "HSC Series Operating temperature range -20°C to 85°C",
+                       b"", 600, 800, {})
+    part_page = Page(10, "Selected pressure code 001GA", b"", 600, 800, {})
+    candidate = Candidate(value=-20, unit="°C", source=Evidence(
+        page=6, quote="Operating temperature range -20°C to 85°C"))
+    bound = bind_candidates({"temperature_min": [candidate]}, ["HSC Series"], "001GA",
+                            [source_page], document_pages=[identity_page, source_page, part_page])
+    validated = validate_candidates(template("sensor"), bound, [source_page])
+
+    assert bound["temperature_min"][0].source.part == "001GA"
+    assert validated["temperature_min"].value == -20
 
 
 def test_unit_like_inh2o_is_not_detected_as_a_product_part():
@@ -348,6 +421,7 @@ def test_selected_part_keeps_its_column_evidence_and_stable_candidate_id(tmp_pat
     result = Pipeline().run(path, template("motor"), selected_part="XYZ-24")
     field = result["fields"]["rated_voltage"]
     assert field["value"] == 24
+    assert not result["variant_selection_unverified"]
     assert field["raw"]["source"]["part"] == "XYZ-24"
     assert field["candidate_id"] == field["candidates"][0]["id"]
     assert field["candidates"][0]["raw"]["source"]["table_cell"] is not None
@@ -356,6 +430,20 @@ def test_selected_part_keeps_its_column_evidence_and_stable_candidate_id(tmp_pat
     assert unselected["requires_part_selection"]
     assert unselected["fields"]["rated_voltage"]["value"] is None
     assert "Select a part to resolve multiple product variants." in unselected["fields"]["rated_voltage"]["issues"]
+
+
+def test_selected_part_keeps_warning_for_unbound_variant_row(tmp_path):
+    path = tmp_path / "unbound-variant-row.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((30, 40), "L12")
+        page.insert_text((30, 60), "Stroke Option 10 mm 30 mm 50 mm 100 mm")
+        doc.save(path)
+
+    result = Pipeline().run(path, template("actuator"), selected_part="L12")
+
+    assert result["fields"]["stroke"]["value"] is None
+    assert result["variant_selection_unverified"]
 
 
 def test_requested_part_must_be_present_in_document(tmp_path):
@@ -415,6 +503,36 @@ def test_qualified_temperature_limits_remain_conflicting():
     assert result["temperature_max"].value is None
 
 
+def test_maxon_dcx6m_winding_selection_binds_exact_real_table_cells():
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "benchmarks/datasets/source/maxon-dcx6m.pdf"
+    if not path.is_file():
+        pytest.skip("Real-data fixture is populated by scripts/fetch_benchmark_data.py")
+
+    pipeline = Pipeline()
+    unselected = pipeline.run(path, template("motor"))
+    assert unselected["requires_part_selection"]
+    assert unselected["fields"]["rated_current"]["value"] is None
+    assert "DCX 6 M winding 1.5 V" in unselected["detected_parts"]
+
+    expected = {
+        "DCX 6 M winding 1.5 V": {"rated_voltage": 1.5, "rated_current": 0.425,
+                                   "rated_torque": 0.000309, "rated_speed": 4950},
+        "DCX 6 M winding 6 V": {"rated_voltage": 6, "rated_current": 0.111,
+                                "rated_torque": 0.000325, "rated_speed": 5690},
+    }
+    for winding, values in expected.items():
+        result = pipeline.run(path, template("motor"), selected_part=winding)
+        assert not result["requires_part_selection"]
+        assert not result["variant_selection_unverified"]
+        for name, value in values.items():
+            field = result["fields"][name]
+            assert field["value"] == pytest.approx(value)
+            assert field["raw"]["source"]["part"] == winding
+            assert field["raw"]["source"]["table_cell"] is not None
+
+
 def test_cable_length_is_not_motor_length():
     page = Page(1, "Connection\nStandard cable\nSingle wires, material PTFE\nLength: 80 mm ±3 mm",
                 b"", 600, 800, {})
@@ -448,6 +566,19 @@ def test_stroke_footnote_marker_is_not_a_spec_value():
 
 def test_sensor_frequency_ignores_serial_bus_clock():
     page = Page(1, "Serial bus active, SCL frequency = 400 kHz", b"", 600, 800, {})
+    candidates = text_extract(page, template("sensor"))
+    assert not candidates.get("frequency")
+
+
+def test_sensor_frequency_ignores_multiline_native_bus_clock(tmp_path):
+    path = tmp_path / "multiline-bus-clock.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((40, 45), "Serial bus active, SCL")
+        page.insert_text((40, 58), "10")
+        page.insert_text((40, 71), "frequency = 400 kHz")
+        doc.save(path)
+    page = read_pages(path, lazy_images=True)[0]
     candidates = text_extract(page, template("sensor"))
     assert not candidates.get("frequency")
 
