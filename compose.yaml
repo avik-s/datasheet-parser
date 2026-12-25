@@ -1,0 +1,106 @@
+name: schematicai
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: schematicai
+      POSTGRES_USER: schematicai
+      POSTGRES_PASSWORD: local-development
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U schematicai"]
+      interval: 5s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 20
+  api:
+    build:
+      context: .
+      target: api
+    environment: &backend
+      DATABASE_URL: postgresql+psycopg://schematicai:local-development@db:5432/schematicai
+      REDIS_URL: redis://redis:6379/0
+      DATA_DIR: /data
+    volumes:
+      - documents:/data
+      - ./datasheet_parser:/app/datasheet_parser:ro
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready', timeout=4)"]
+      interval: 10s
+      timeout: 6s
+      retries: 12
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+  worker:
+    cpus: 5.0
+    build:
+      context: .
+      target: worker
+    # Reuse lightweight native workers. Recycle after OCR or other memory growth.
+    command: ["celery", "-A", "datasheet_parser.tasks:celery", "worker", "--loglevel=INFO", "--concurrency=1", "--max-tasks-per-child=25", "--max-memory-per-child=1500000"]
+    environment:
+      <<: *backend
+      OMP_NUM_THREADS: "5"
+      OMP_THREAD_LIMIT: "5"
+      OPENBLAS_NUM_THREADS: "5"
+      MKL_NUM_THREADS: "5"
+    volumes:
+      - documents:/data
+      - ./datasheet_parser:/app/datasheet_parser:ro
+      - model_cache:/root/.cache
+      - paddle_cache:/root/.paddlex
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A datasheet_parser.tasks:celery inspect ping --destination celery@$$HOSTNAME --timeout 5 | grep -q pong"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+  beat:
+    build:
+      context: .
+      target: api
+    command: ["celery", "-A", "datasheet_parser.tasks:celery", "beat", "--loglevel=INFO", "--schedule=/tmp/celerybeat-schedule"]
+    environment: *backend
+    volumes:
+      - ./datasheet_parser:/app/datasheet_parser:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os; from redis import Redis; Redis.from_url(os.environ['REDIS_URL'], socket_timeout=3).ping()"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+  web:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+volumes:
+  postgres:
+  redis:
+  documents:
+  model_cache:
+  paddle_cache:

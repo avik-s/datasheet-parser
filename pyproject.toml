@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "datasheet-parser"
+version = "0.1.0"
+description = "Structured extraction from engineering datasheets"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic==2.14.4",
+    "pymupdf==1.28.2",
+    "fastapi==0.168.3",
+    "uvicorn[standard]==0.58.0",
+    "python-multipart==0.0.37",
+    "sqlalchemy==2.1.10",
+    "psycopg[binary]==3.3.10",
+    "celery[redis]==5.7.0",
+    "httpx==0.29.0",
+    "jsonschema==4.26.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "httpx2>=2.0"]
+engines = ["docling==2.159.1", "paddleocr==3.8.0", "transformers==5.27.1", "torch==2.16.0", "torchvision==0.29.2"]
+
+[tool.setuptools.packages.find]
+include = ["datasheet_parser*"]
+
+[project.scripts]
+datasheet-parser = "datasheet_parser.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = [
+    "ignore:builtin type (SwigPyPacked|SwigPyObject|swigvarlink) has no __module__ attribute:DeprecationWarning",
+]
